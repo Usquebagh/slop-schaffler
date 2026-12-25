@@ -6,7 +6,7 @@ Turns straight 4/4 songs into a shuffle. Drop in a whole track or a loop, and Sl
 
 It's a VST3 instrument for macOS, made for Ableton Live.
 
-![Slop Schaffler showing the original audio above and the shuffled result below](docs/slop-schaffler.png)
+![Slop Schaffler in Ableton Live, with a drum loop above and its shuffled result below](docs/slop-schaffler.png)
 
 ## How it works
 
@@ -29,6 +29,10 @@ Every kick survives and the off-beat now falls two thirds of the way through the
 - **Start of shuffle.** For songs with a loose intro, mark the first real beat. The intro plays uncut and the shuffle starts there, on a bar line.
 - **Loop and explore.** Click the waveform to loop 8 or 16 bars from there. Scroll, zoom, and compare with the original.
 - **Get it out.** Drag the result straight into Live, or save a WAV at the tempo you're hearing.
+
+Here the shuffle starts at the red marker, and the intro before it is left uncut:
+
+![The red marker showing where the shuffle starts, with an uncut intro to its left](docs/start-of-shuffle.png)
 
 ## Install
 
