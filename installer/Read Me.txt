@@ -1,0 +1,32 @@
+SLOP SCHAFFLER by Lektroboy
+
+Turns straight 4/4 songs and loops into a shuffle by cutting slices out and closing the gaps.
+For macOS 12 or later, on Apple silicon and Intel Macs. Works in Ableton Live and other hosts that load VST3 instruments.
+
+
+INSTALL
+1. Unzip everything.
+2. Double-click "Install Slop Schaffler.command".
+3. Restart Live, search for "Slop" and drag it onto a MIDI track.
+
+If macOS blocks the installer or uninstaller: the plugin isn't signed with a paid Apple certificate, so this is expected
+on a downloaded copy. Click Done, open System Settings > Privacy & Security, scroll down
+and click Open Anyway. Only do this if you got the zip from someone you trust.
+
+
+QUICK START
+1. Drop a song or loop on the window. It finds the tempo. Type the BPM if it guesses wrong.
+2. Click a waveform to loop from that bar. Press STOP to stop.
+3. Turn CUT SIZE, then OFFSET. These two decide how clean or messy the effect is.
+4. SAMPLE TEMPO plays at the song's own speed. PROJECT TEMPO follows Live, with the pitch locked.
+5. If the song has an intro with no steady beat, press START OF SHUFFLE and click the first real beat,
+   or drag the red SHUFFLE STARTS marker to it.
+   The intro then plays uncut and the shuffle starts there. Zoom in to be exact. Press the button again to go back to the start.
+   If the tempo looks wrong, press DETECT afterwards: it listens only from that point on.
+6. SAVE WAV, or drag the result into Live. In Live, turn Warp off on the clip and set Start to 0.
+
+
+UNINSTALL
+Double-click "Uninstall Slop Schaffler.command", then type y and press Return. It moves the plugin to the Trash,
+including older versions under earlier names. If macOS blocks it, use Open Anyway as described above.
+Clips you dragged into Live stay in Music > Slop Schaffler, because your sets may use them.

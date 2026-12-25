@@ -62,7 +62,7 @@ Range<float> Clip::range (int64 from, int64 to) const
 
 ShuffleProcessor::ShuffleProcessor()
     : AudioProcessor (BusesProperties().withOutput ("Output", AudioChannelSet::stereo(), true)),
-      Thread ("Shuffle Cutter"), params (*this, nullptr, "params", layout())
+      Thread ("Slop Schaffler"), params (*this, nullptr, "params", layout())
 {
     formats.registerBasicFormats();
     // Windowed-sinc table for clean playback at any sample rate or pitch
@@ -96,6 +96,7 @@ engine::Params ShuffleProcessor::readParams() const
     engine::Params p;
     p.loop = v ("loopmode") > 0.5; p.bars = roundToInt (v ("bars"));
     p.bpm = v ("bpm"); p.slicesPerBar = 8 << roundToInt (v ("slice"));
+    p.keepIntro = keepIntro && ! p.loop;
     p.startSec = anchor + v ("start") * 0.001; p.endNudgeSec = v ("end") * 0.001;
     p.cutShiftSec = v ("shift") * 0.001; p.cutSize = v ("size") * 0.01; p.crossfadeSec = v ("fade") * 0.001;
     for (int i = 0; i < engine::patternLength; ++i) p.cut[(size_t) i] = params.getRawParameterValue (cutId (i))->load() > 0.5f;
@@ -116,7 +117,11 @@ void ShuffleProcessor::run()
             const auto& a = sourceClip->audio;
             std::vector<float> mono ((size_t) a.getNumSamples());
             for (int c = 0; c < a.getNumChannels(); ++c) FloatVectorOperations::addWithMultiply (mono.data(), a.getReadPointer (c), 1.0f / (float) a.getNumChannels(), a.getNumSamples());
-            auto r = detect::analyse (mono.data(), (int64) mono.size(), sourceRate);
+            // With a start of shuffle set, listen only from there, and leave it where the user put it
+            const bool fromStart = keepIntro;
+            const int64 skip = fromStart ? jlimit ((int64) 0, (int64) mono.size() / 2, (int64) (anchor * sourceRate)) : 0;
+            auto r = detect::analyse (mono.data() + skip, (int64) mono.size() - skip, sourceRate);
+            if (fromStart) r.isLoop = false;
             const double seconds = (double) mono.size() / sourceRate;
             const ScopedLock l (stateLock);
             if (const double named = engine::labelledBpm (currentName.toStdString()); named > 0)
@@ -127,7 +132,7 @@ void ShuffleProcessor::run()
                 r.confidence = 1;
             }
             found = { true, r.isLoop, jmax (1, r.bars), r.bpm };
-            anchor = r.isLoop ? 0.0 : r.beatOneSec;
+            if (! fromStart) anchor = r.isLoop ? 0.0 : r.beatOneSec;
             status = r.confidence < 0.45 ? "Not sure of the tempo - check the BPM" : String();
             triggerAsyncUpdate();
         }
@@ -176,6 +181,7 @@ void ShuffleProcessor::doLoad()
     if (! reader->read (&clip->audio, 0, (int) reader->lengthInSamples, 0, true, true))
         return fail ("Can't read " + r->name);
     clip->buildPeaks();
+    if (r->detect) keepIntro = false;
     sourceClip = clip; sourceRate = reader->sampleRate; haveRendered = false;
 
     MemoryBlock bytes = std::move (r->bytes);
@@ -252,6 +258,53 @@ void ShuffleProcessor::scaleTempo (double f)
 void ShuffleProcessor::moveBeatOne (double s) { anchor = s; updateHostDisplay (ChangeDetails().withNonParameterStateChanged (true)); }
 void ShuffleProcessor::redetect() { wantDetect = true; }
 
+void ShuffleProcessor::setShuffleStart (double s)
+{
+    if (! keepIntro) anchorBefore = anchor.load();
+    anchor = jmax (0.0, s); keepIntro = true;
+    updateHostDisplay (ChangeDetails().withNonParameterStateChanged (true));
+}
+
+void ShuffleProcessor::clearShuffleStart()
+{
+    if (! keepIntro) return;
+    keepIntro = false; anchor = anchorBefore.load();
+    updateHostDisplay (ChangeDetails().withNonParameterStateChanged (true));
+}
+
+double ShuffleProcessor::nearestHit (const Render& r, double seconds, double window)
+{
+    const auto& a = r.source->audio;
+    const int hop = jmax (1, roundToInt (r.sampleRate * 0.001));
+    const int from = roundToInt ((seconds - window) * 1000) - 6, count = roundToInt (window * 2000) + 16;
+    std::vector<float> e ((size_t) count);
+    for (int i = 0; i < count; ++i)
+    {
+        const int at = (from + i) * hop;
+        if (at >= 0 && at + hop <= a.getNumSamples())
+            for (int c = 0; c < a.getNumChannels(); ++c) e[(size_t) i] = jmax (e[(size_t) i], a.getMagnitude (c, at, hop));
+    }
+    int best = -1; float rise = 0, before = 0;
+    for (int i = 5; i + 5 < count; ++i)
+    {
+        float was = 0, now = 0;
+        for (int k = 1; k <= 5; ++k) { was = jmax (was, e[(size_t) (i - k)]); now = jmax (now, e[(size_t) (i + k - 1)]); }
+        if (now - was > rise + 1e-6f) { rise = now - was; before = was; best = i; }
+    }
+    if (best < 0 || rise < 0.05f || rise < before * 0.4f) return seconds;
+    // Walk to where the hit first rises out of what came before
+    while (best < count - 1 && e[(size_t) best] < before + rise * 0.1f) ++best;
+    return (from + best) * hop / r.sampleRate;
+}
+
+double ShuffleProcessor::moved (const engine::Plan& a, const engine::Plan& b, double f)
+{
+    const double ia = a.grid.introBeats(), ib = b.grid.introBeats(), ta = a.grid.beats(), tb = b.grid.beats(), at = f * ta;
+    if (ta <= 0 || tb <= 0) return 0;
+    const double to = at < ia ? at / ia * ib : ib + (at - ia) / (ta - ia) * (tb - ib);
+    return jlimit (0.0, 0.9999, to / tb);
+}
+
 bool ShuffleProcessor::canLoad (const String& p)
 {
     return p.endsWithIgnoreCase (".wav") || p.endsWithIgnoreCase (".aif") || p.endsWithIgnoreCase (".aiff") || p.endsWithIgnoreCase (".flac")
@@ -270,7 +323,10 @@ ShuffleProcessor::Export ShuffleProcessor::getExport() const
     Export e;
     e.render = getRender();
     if (e.render != nullptr)
-        e.bpm = params.getRawParameterValue ("sync")->load() > 0.5f ? projectBpm.load() : e.render->outputBpm();
+    {
+        e.project = params.getRawParameterValue ("sync")->load() > 0.5f;
+        e.bpm = e.project ? projectBpm.load() : e.render->outputBpm();
+    }
     e.gain = Decibels::decibelsToGain (params.getRawParameterValue ("gain")->load());
     return e;
 }
@@ -288,9 +344,12 @@ bool ShuffleProcessor::Export::write (const File& file) const
     const auto& in = render->result->audio;
     const double sr = render->sampleRate;
     const int channels = in.getNumChannels(), inLen = in.getNumSamples();
-    const double rate = bpm / render->outputBpm();              // input samples per output sample
-    const bool stretch = std::abs (rate - 1) > 5e-4;            // the same rule as playback
-    const int outLen = stretch ? roundToInt (inLen / rate) : inLen;
+    // Input samples per output sample. An uncut intro is still at the song's first tempo.
+    Warp warp;
+    warp.split = render->plan.grid.introLength();
+    if (project) { warp.inc = bpm / render->outputBpm(); warp.introInc = warp.split > 0 ? bpm / render->sourceBpm() : warp.inc; }
+    const bool stretch = std::abs (warp.inc - 1) > 5e-4 || std::abs (warp.introInc - 1) > 5e-4; // the same rule as playback
+    const int outLen = stretch ? roundToInt (warp.until (0, inLen)) : inLen;
 
     TemporaryFile temp (file); // a failed or cancelled save never leaves half a file behind
     {
@@ -303,7 +362,14 @@ bool ShuffleProcessor::Export::write (const File& file) const
         AudioBuffer<float> out (channels, size);
         Stretcher s;
         AudioBuffer<float> feed;
-        int64 fed = 0; int lead = 0;
+        int64 fed = 0;
+        // The stretcher needs audio from slightly ahead of what it is putting out
+        auto needed = [&] (int64 at)
+        {
+            const double p = warp.advance (0, (double) at);
+            const int lead = p >= warp.split ? s.outputSeekLength ((float) warp.inc) : (int) (s.inputLatency() + warp.advance (p, s.outputLatency()) - p);
+            return (int64) std::llround (p) + lead;
+        };
         auto fill = [&] (int count)
         {
             feed.setSize (channels, jmax (1, count), false, false, true);
@@ -320,7 +386,7 @@ bool ShuffleProcessor::Export::write (const File& file) const
         if (stretch)
         {
             s.configure (channels, roundToInt (sr * 0.08), roundToInt (sr * 0.02)); // as in playback
-            lead = s.outputSeekLength ((float) rate);
+            const int lead = (int) needed (0);
             fill (lead);
             s.outputSeek (feed.getArrayOfReadPointers(), lead);
         }
@@ -329,7 +395,7 @@ bool ShuffleProcessor::Export::write (const File& file) const
             const int n = jmin (size, outLen - done);
             if (stretch)
             {
-                fill ((int) ((int64) std::llround ((done + n) * rate) + lead - fed));
+                fill ((int) (needed (done + n) - fed));
                 s.process (feed.getArrayOfReadPointers(), feed.getNumSamples(), out.getArrayOfWritePointers(), n);
             }
             else for (int c = 0; c < channels; ++c) out.copyFrom (c, 0, in, c, done, n);
@@ -351,9 +417,10 @@ std::shared_ptr<ShuffleProcessor::ExportJob> ShuffleProcessor::startExport (cons
 //==============================================================================
 void ShuffleProcessor::getStateInformation (MemoryBlock& out)
 {
-    ValueTree t ("ShuffleCutter");
+    ValueTree t ("ShuffleCutter"); // the original name, so older sets still open
     t.appendChild (params.copyState(), nullptr);
     t.setProperty ("anchor", anchor.load(), nullptr);
+    if (keepIntro) { t.setProperty ("intro", true, nullptr); t.setProperty ("anchorBefore", anchorBefore.load(), nullptr); }
     {
         const ScopedLock l (stateLock);
         t.setProperty ("file", (request != nullptr ? request->file : currentFile).getFullPathName(), nullptr);
@@ -369,7 +436,7 @@ void ShuffleProcessor::setStateInformation (const void* data, int size)
     auto t = ValueTree::readFromData (data, (size_t) size);
     if (! t.hasType ("ShuffleCutter")) return;
     if (auto p = t.getChildWithName ("params"); p.isValid()) params.replaceState (p);
-    anchor = (double) t["anchor"];
+    anchor = (double) t["anchor"]; anchorBefore = (double) t["anchorBefore"]; keepIntro = (bool) t["intro"];
     const String path = t["file"], name = t["name"];
     if (name.isEmpty()) return;
     const ScopedLock l (stateLock);
@@ -396,10 +463,11 @@ void ShuffleProcessor::prepareToPlay (double sr, int)
 ShuffleProcessor::Speed ShuffleProcessor::speedFor (const Render& r, double projectBpm, double pitch) const
 {
     const double natural = r.sampleRate / hostRate * pitch;
-    if (params.getRawParameterValue ("sync")->load() < 0.5f) return { natural, natural };
-    const double length = playOriginal ? r.plan.grid.length() : (double) r.plan.outLength;
-    const double tempo = length / r.plan.grid.beats() * projectBpm / 60 / hostRate;
-    return { jlimit (natural / maxStretch, natural * maxStretch, tempo), natural };
+    if (params.getRawParameterValue ("sync")->load() < 0.5f) return { natural, natural, natural };
+    const double uncut = r.plan.grid.length() / r.plan.grid.beats(); // samples per beat
+    auto tempo = [&] (double perBeat) { return jlimit (natural / maxStretch, natural * maxStretch, perBeat * projectBpm / 60 / hostRate); };
+    const double main = tempo (playOriginal ? uncut : r.plan.samplesPerBeat());
+    return { main, r.plan.grid.introSteps > 0 ? tempo (uncut) : main, natural };
 }
 
 void ShuffleProcessor::stopVoice()
@@ -427,8 +495,9 @@ void ShuffleProcessor::startVoice (Mode m, double fraction, Speed speed, float g
     current = (current + 1) % (int) voices.size();
     auto& v = voices[(size_t) current];
     v.active = false; v.stretcher = -1;
-    v.render = r; v.original = playOriginal; v.gain = gain; v.inc = speed.inc; v.readInc = speed.readInc;
-    v.pos = r != nullptr && v.length() > 1 ? fraction * v.length() : 0;
+    v.render = r; v.original = playOriginal; v.gain = gain; v.readInc = speed.readInc;
+    v.warp = { r != nullptr && ! v.original ? r->plan.grid.introLength() : 0.0, speed.introInc, speed.inc };
+    v.pos = r != nullptr && v.length() > 1 ? v.posAt (fraction * v.beats()) : 0;
     v.env = fadeIn ? 0.0f : 1.0f;
     v.envStep = fadeIn ? (float) (1.0 / (0.004 * hostRate)) : 0.0f;
     mode = m;
@@ -436,7 +505,7 @@ void ShuffleProcessor::startVoice (Mode m, double fraction, Speed speed, float g
     if (speed.needsStretch())
     {
         const int s = claimStretcher();
-        const int lead = jmin (readBuffer.getNumSamples(), stretchers[(size_t) s].outputSeekLength ((float) (v.inc / v.readInc)));
+        const int lead = jmin (readBuffer.getNumSamples(), stretchers[(size_t) s].outputSeekLength ((float) (v.rate() / v.readInc)));
         v.readPos = v.pos;
         read (v, v.readPos, v.readInc, readBuffer.getArrayOfWritePointers(), lead);
         stretchers[(size_t) s].outputSeek (readBuffer.getArrayOfReadPointers(), lead); // no added latency: the first sample out is the hit itself
@@ -482,19 +551,22 @@ void ShuffleProcessor::renderVoice (Voice& v, AudioBuffer<float>& out, int start
 {
     while (count > 0 && v.active)
     {
-        const int n = jmin (count, chunk);
+        int n = jmin (count, chunk);
+        if (v.pos < v.warp.split && v.warp.introInc > 0) // change speed on the exact sample where the shuffle starts
+            n = jlimit (1, n, (int) std::ceil (jmin (1e6, (v.warp.split - v.pos) / v.warp.introInc)));
         if (v.stretcher < 0)
-            read (v, v.pos, v.inc, voiceBuffer.getArrayOfWritePointers(), n);
+            read (v, v.pos, v.rate(), voiceBuffer.getArrayOfWritePointers(), n);
         else
         {
             auto& s = stretchers[(size_t) v.stretcher];
             // Keep the read point exactly as far ahead as the stretcher needs, so nothing drifts
-            const double lead = (s.inputLatency() + s.outputLatency() * v.inc / v.readInc) * v.readInc;
-            const int feed = jlimit (0, readBuffer.getNumSamples(), roundToInt ((v.inc * n + lead - v.ahead) / v.readInc));
+            const double next = v.warp.advance (v.pos, n), moves = next - v.pos;
+            const double lead = s.inputLatency() * v.readInc + v.warp.advance (next, s.outputLatency()) - next;
+            const int feed = jlimit (0, readBuffer.getNumSamples(), roundToInt ((moves + lead - v.ahead) / v.readInc));
             read (v, v.readPos, v.readInc, readBuffer.getArrayOfWritePointers(), feed);
             s.process (readBuffer.getArrayOfReadPointers(), feed, voiceBuffer.getArrayOfWritePointers(), n);
-            v.ahead += feed * v.readInc - v.inc * n;
-            v.pos += v.inc * n;
+            v.ahead += feed * v.readInc - moves;
+            v.pos = next;
             while (v.pos >= v.length()) v.pos -= v.length();
         }
         const float* in[2] { voiceBuffer.getReadPointer (0), voiceBuffer.getReadPointer (1) };
@@ -547,7 +619,12 @@ void ShuffleProcessor::processBlock (AudioBuffer<float>& out, MidiBuffer& midi)
         if (l.isLocked() && latest != nullptr && (v.render != latest || (v.active && v.original != playOriginal)))
         {
             const bool playing = v.active && v.envStep >= 0 && mode != Mode::none;
-            const double where = playing ? v.pos / v.length() : 0;
+            double where = playing ? v.fraction() : 0;
+            if (v.render != nullptr && v.render != latest)
+            {
+                if (playing) where = moved (v.render->plan, latest->plan, where);
+                previewStart = moved (v.render->plan, latest->plan, previewStart);
+            }
             const float g = v.gain;
             stopVoice();
             current = (current + 1) % (int) voices.size();
@@ -565,14 +642,20 @@ void ShuffleProcessor::processBlock (AudioBuffer<float>& out, MidiBuffer& midi)
     if (! rolling || ! project) notesInCharge = mode == Mode::note;
     for (const auto meta : midi) if (meta.getMessage().isNoteOn()) notesInCharge = true;
 
+    // The preview loops until stopped, so Live's play button must be able to take over from it
+    if (project && rolling && ! wasRolling && mode == Mode::preview) previewWanted = false;
+    wasRolling = rolling;
+
+    int done = 0;
     if (! ready) { mode = Mode::none; if (previewWanted && r != nullptr) previewWanted = false; }
     else
     {
         const double beats = r->plan.grid.beats();
-        if (previewWanted && mode != Mode::preview)
+        const bool again = previewRestart.exchange (false);
+        if (previewWanted && (again || mode != Mode::preview))
         {
             startVoice (Mode::preview, jlimit (0.0, 0.9999, previewStart.load()), speedFor (*r, bpm, 1), 1.0f, previewStart > 0);
-            previewLeft = 32; // beats: 8 bars
+            previewDone = 0;
         }
         else if (! previewWanted && mode == Mode::preview) { stopVoice(); mode = Mode::none; }
 
@@ -581,15 +664,30 @@ void ShuffleProcessor::processBlock (AudioBuffer<float>& out, MidiBuffer& midi)
         {
             auto& v = voices[(size_t) current];
             const auto speed = speedFor (*r, bpm, notePitch());
-            if (speed.needsStretch() != (v.stretcher >= 0)) startVoice (mode, v.pos / v.length(), speed, v.gain, true);
-            else { v.inc = speed.inc; v.readInc = speed.readInc; }
+            if (speed.needsStretch() != (v.stretcher >= 0)) startVoice (mode, v.fraction(), speed, v.gain, true);
+            else { v.warp.inc = speed.inc; v.warp.introInc = speed.introInc; v.readInc = speed.readInc; }
         }
 
         if (mode == Mode::preview)
         {
             auto& v = voices[(size_t) current];
-            previewLeft -= n * v.inc / v.length() * beats;
-            if (previewLeft <= 0) { stopVoice(); mode = Mode::none; previewWanted = false; }
+            // Go round the chosen bars until stopped, turning back on the exact sample. A song never runs past its end.
+            const double most = previewBars * 4, from = jlimit (0.0, 0.9999, previewStart.load());
+            const double span = r->params.loop ? most : jmin (most, (1 - from) * beats);
+            auto beatsIn = [] (const Voice& w, int count) { return w.beatAt (w.warp.advance (w.pos, count)) - w.beatAt (w.pos); };
+            const double turn = v.beatAt (v.pos) + span - previewDone; // the beat to go back at
+            const double wait = jmax (0.0, v.warp.until (v.pos, v.posAt (turn)));
+            if (wait >= n) previewDone += beatsIn (v, n);
+            else if (const double laps = span / beats; r->params.loop && std::abs (laps - std::round (laps)) < 1e-9)
+                previewDone += beatsIn (v, n) - span; // a short loop already comes back to the same place by itself
+            else
+            {
+                done = (int) std::ceil (wait);
+                const double late = jmax (0.0, previewDone + beatsIn (v, done) - span);
+                renderAll (out, 0, done);
+                startVoice (Mode::preview, jmin (0.9999, from + late / beats), speedFor (*r, bpm, 1), 1.0f, true);
+                previewDone = late + beatsIn (voices[(size_t) current], n - done);
+            }
         }
         else if (project && rolling && ! notesInCharge)
         {
@@ -598,21 +696,25 @@ void ShuffleProcessor::processBlock (AudioBuffer<float>& out, MidiBuffer& midi)
             if (mode != Mode::transport) startVoice (Mode::transport, where, speed, 1.0f, where > 1e-5);
             auto& v = voices[(size_t) current];
             const double len = v.length();
-            double err = where * len - v.pos;
+            double err = v.posAt (where * beats) - v.pos;
             if (err > len / 2) err -= len; else if (err < -len / 2) err += len;
             if (std::abs (err) > 0.02 * r->sampleRate) startVoice (Mode::transport, where, speed, 1.0f, true); // the user jumped
-            else v.inc = jmax (0.0, speed.inc + err / n * 0.5); // glide onto the exact position
+            else // glide onto the exact position
+            {
+                v.warp.inc = jmax (0.0, speed.inc + err / n * 0.5);
+                v.warp.introInc = jmax (0.0, speed.introInc + err / n * 0.5);
+            }
         }
         else if (mode == Mode::transport) { stopVoice(); mode = Mode::none; }
     }
 
-    int done = 0;
     for (const auto meta : midi)
     {
         const auto msg = meta.getMessage();
         const int at = jlimit (done, n, meta.samplePosition);
-        if (msg.isNoteOn() && ready && mode != Mode::preview)
+        if (msg.isNoteOn() && ready)
         {
+            previewWanted = false;
             renderAll (out, done, at - done); done = at;
             heldNote = msg.getNoteNumber();
             startVoice (Mode::note, 0, speedFor (*r, bpm, std::exp2 ((heldNote - 60) / 12.0)), msg.getFloatVelocity(), false);
@@ -630,7 +732,7 @@ void ShuffleProcessor::processBlock (AudioBuffer<float>& out, MidiBuffer& midi)
     gainSmooth.setTargetValue (Decibels::decibelsToGain (params.getRawParameterValue ("gain")->load()));
     gainSmooth.applyGain (out, n);
     auto& v = voices[(size_t) current];
-    playhead = v.active && mode != Mode::none ? v.pos / v.length() : -1.0;
+    playhead = v.active && mode != Mode::none ? v.fraction() : -1.0;
 }
 
 AudioProcessorEditor* ShuffleProcessor::createEditor() { return new ShuffleEditor (*this); }

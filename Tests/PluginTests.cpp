@@ -158,15 +158,159 @@ static void exportTest (const File& song, const File& out)
     set ("sync", 0); CHECK (std::abs (p.getExport().bpm - r->outputBpm()) < 1e-6);
 }
 
+// Mouse on the real window: what is clicked or scrolled to must be what plays
+static void viewTests (const File& song, const File& out)
+{
+    ShuffleProcessor p; p.loadFile (song); CHECK (waitFor (p, song.getFileNameWithoutExtension()));
+    auto r = p.getRender(); const double sr = r->sampleRate, bars = r->plan.grid.beats() / 4;
+    p.setRateAndBufferSizeDetails (sr, 512); p.prepareToPlay (sr, 512);
+    std::unique_ptr<ShuffleEditor> ed (static_cast<ShuffleEditor*> (p.createEditor())); pump (100);
+    auto ev = [&] (float x, float y, float downX, bool dragged, ModifierKeys m = {}) { return MouseEvent (Desktop::getInstance().getMainMouseSource(), { x, y }, m, 0, 0, 0, 0, 0, ed.get(), ed.get(), Time::getCurrentTime(), { downX, y }, Time::getCurrentTime(), 1, dragged); };
+    auto click = [&] (float x, float y) { ed->mouseDown (ev (x, y, x, false)); ed->mouseUp (ev (x, y, x, false)); };
+    auto button = [&] (const String& t) { for (auto* c : ed->getChildren()) if (auto* b = dynamic_cast<TextButton*> (c); b && b->getButtonText() == t) return b; return (TextButton*) nullptr; };
+    auto press = [&] (const String& t) { auto* b = button (t); CHECK (b != nullptr); if (b) b->onClick(); pump (50); };
+    const float waveY = 170, mapY = 369, left = 14, width = 952;
+    auto startsAt = [&] (double bar) { // the sound itself, not just the marker. Bars can start between two samples.
+        play (p, 1024, 512); const double at = bar / bars * r->plan.outLength + 1024; const int n = 8192;
+        const auto got = play (p, n, 512); const auto& a = r->result->audio; double best = 1e9, where = 0;
+        for (double d = -8; d <= 8; d += 0.125)
+        {
+            const double q = at + d; const int k = (int) std::floor (q); const float f = (float) (q - k); double e = 0, t = 1e-12;
+            for (int i = 0; i < n; ++i) { const double x = a.getSample (0, k + i) * (1 - f) + a.getSample (0, k + i + 1) * f, y = got.getSample (0, i); e += (x - y) * (x - y); t += x * x; }
+            if (e / t < best) { best = e / t; where = d; }
+        }
+        std::printf ("  clicked bar %.0f: sound starts %.3f samples from it, %.2f%% different\n", bar + 1, where, 100 * best);
+        return best < 0.02 && std::abs (where) < 1; };
+
+    click (left + width * 3.5f / 8, waveY); CHECK (p.isPreviewing()); CHECK (startsAt (3)); // stopped: a click plays from there
+    click (left + width * 5.5f / 8, waveY); CHECK (startsAt (5));                            // playing: a click jumps
+    pump (60); shot (*ed, out.getChildFile ("ui_clicked.png"));
+    press ("STOP"); play (p, 2048, 512); CHECK (! p.isPreviewing());
+
+    ed->mouseDown (ev (left + width / 2, mapY, left + width / 2, false)); ed->mouseUp (ev (left + width / 2, mapY, left + width / 2, false));
+    const double mid = std::round (bars / 2 - 4); CHECK (! p.isPreviewing()); CHECK (std::abs (p.previewFrom * bars - mid) < 1e-6);
+    press ("PLAY 8 BARS"); CHECK (startsAt (mid)); pump (60); shot (*ed, out.getChildFile ("ui_scrolled.png"));
+    // Scrolling away while it plays must not be pulled back, or change the sound
+    MouseWheelDetails w {}; w.deltaY = -1;
+    for (int i = 0; i < 4; ++i) ed->mouseWheelMove (ev (400, waveY, 400, false), w);
+    const double looked = p.previewFrom * bars; CHECK (looked > mid + 10); play (p, 4096, 512); pump (100);
+    CHECK (std::abs (p.playhead * bars - mid) < 1); CHECK (std::abs (p.previewFrom * bars - looked) < 1e-6);
+    click (left + 2, waveY); CHECK (std::abs (p.previewFrom * bars - looked) < 1.01); CHECK (startsAt (std::round (p.previewFrom * bars)));
+    press ("STOP"); play (p, 2048, 512);
+
+    for (int want : { 16, 8 })
+    {
+        // It must go round for ever, landing on the exact sample each time
+        press (String (want) + " BARS"); const double from = p.previewFrom * r->plan.outLength; press ("PLAY " + String (want) + " BARS");
+        const double lap = want / bars * r->plan.outLength; const auto& a = r->result->audio;
+        for (int64 at = 0; at < (int64) (3 * lap); at += 512)
+        {
+            play (p, 512, 512); double q = from + std::fmod (at + 512.0, lap); double err = std::abs (p.playhead * r->plan.outLength - q); err = jmin (err, std::abs (err - lap));
+            if (err > 1) { CHECK (err <= 1); std::printf ("  lap %.2f: %.2f samples out\n", at / lap, err); break; }
+        }
+        CHECK (p.isPreviewing()); ignoreUnused (a); std::printf ("  %d BARS: 3 laps, never more than a sample out\n", want);
+        press ("STOP"); play (p, 2048, 512); CHECK (play (p, 2048, 512).getMagnitude (0, 2048) == 0);
+    }
+    // Zooming keeps the marker, right out to the whole song and in to one beat
+    const double before = p.previewFrom; for (int i = 0; i < 6; ++i) press ("-");
+    shot (*ed, out.getChildFile ("ui_whole.png")); for (int i = 0; i < 14; ++i) press ("+");
+    for (int i = 0; i < 3; ++i) ed->mouseMagnify (ev (400, waveY, 400, false), 0.5f);
+    CHECK (juce::approximatelyEqual (before, p.previewFrom.load())); shot (*ed, out.getChildFile ("ui_zoomed.png"));
+    // Near the end of a song it stops, rather than starting the song again
+    p.previewFrom = (bars - 2) / bars; p.setPreview (true); double least = 1;
+    for (int n = 0; n < (int) (5 / bars * r->plan.outLength / 512); ++n) { play (p, 512, 512); least = jmin (least, p.playhead.load()); }
+    CHECK (p.isPreviewing()); CHECK (least >= (bars - 2.01) / bars);
+    // Live's play button and MIDI notes both take over from a looping preview
+    Head h; h.bpm = 136; p.setPlayHead (&h); auto* sync = p.params.getParameter ("sync"); sync->setValueNotifyingHost (1); play (p, 4096, 512, {}, &h);
+    CHECK (p.isPreviewing()); h.playing = true; h.ppq = 16; play (p, 4096, 512, {}, &h); CHECK (! p.isPreviewing()); CHECK (std::abs (p.playhead * bars * 4 - h.ppq) < 0.05);
+    p.setPreview (true); play (p, 4096, 512, {}, &h); CHECK (p.isPreviewing()); // and PLAY still works while Live runs
+    h.playing = false; MidiBuffer m; m.addEvent (MidiMessage::noteOn (1, 60, 1.0f), 0); play (p, 4096, 512, m, &h); CHECK (! p.isPreviewing()); CHECK (p.playhead * bars < 1);
+    p.setPlayHead (nullptr);
+}
+
+// A loose 5.3 s intro (a held note, no beat), then kicks at 120. The user marks the first kick.
+static void introTests (const File& out)
+{
+    const double sr = 44100, host = 48000, intro = 5.3; const int len = (int) (sr * (intro + 16));
+    AudioBuffer<float> a (2, len); a.clear();
+    for (int i = 0; i < (int) (sr * intro); ++i) for (int c = 0; c < 2; ++c) a.setSample (c, i, 0.15f * (float) std::sin (MathConstants<double>::twoPi * 440 * i / sr));
+    for (int b = 0; b < 32; ++b) for (int i = 0; i < 4000; ++i) for (int c = 0; c < 2; ++c) a.addSample (c, (int) (sr * intro) + b * 22050 + i, 0.8f * (float) (std::exp (-i / 900.0) * std::cos (MathConstants<double>::twoPi * 70 * i / sr)));
+    auto f = out.getChildFile ("loose intro 120bpm.wav"); f.deleteFile();
+    { std::unique_ptr<OutputStream> o = f.createOutputStream(); auto w = WavAudioFormat().createWriterFor (o, AudioFormatWriterOptions().withSampleRate (sr).withNumChannels (2).withBitsPerSample (24)); w->writeFromAudioSampleBuffer (a, 0, len); }
+
+    ShuffleProcessor p; Head h; p.setPlayHead (&h); p.setRateAndBufferSizeDetails (host, 512); p.prepareToPlay (host, 512);
+    p.loadFile (f); CHECK (waitFor (p, "loose intro 120bpm")); p.userSetLoopMode (false); p.moveBeatOne (0); pump (300);
+    const auto plain = p.getRender(); CHECK (! p.hasShuffleStart() && plain->plan.grid.introSteps == 0); // by default it starts at the start
+    std::unique_ptr<ShuffleEditor> ed (static_cast<ShuffleEditor*> (p.createEditor())); pump (100);
+    auto ev = [&] (float x, float downX, bool dragged) { return MouseEvent (Desktop::getInstance().getMainMouseSource(), { x, 200 }, {}, 0, 0, 0, 0, 0, ed.get(), ed.get(), Time::getCurrentTime(), { downX, 200 }, Time::getCurrentTime(), 1, dragged); };
+    auto button = [&] (const String& t) { for (auto* c : ed->getChildren()) if (auto* b = dynamic_cast<TextButton*> (c); b && b->getButtonText() == t) return b; return (TextButton*) nullptr; };
+    const float kickX = 14 + 952 * (float) (intro / 16); // 8 bars at 120 in view
+    auto placed = [&] { auto r = p.getRender(); const double s = r->params.startSec; std::printf ("  marker landed %.1f ms from the first kick, intro %d bars\n", (s - intro) * 1000, r->plan.grid.introSteps / 16); CHECK (std::abs (s - intro) < 0.003); CHECK (r->plan.grid.introSteps == 48); };
+
+    // Way one: the button, then a click 3 pixels off. It must find the kick, and play from it.
+    button ("START OF SHUFFLE")->onClick(); pump (60); CHECK (button ("CLICK FIRST BEAT") != nullptr); CHECK (! p.isPreviewing());
+    ed->mouseDown (ev (kickX + 3, kickX + 3, false)); ed->mouseUp (ev (kickX + 3, kickX + 3, false)); pump (400); placed();
+    CHECK (p.isPreviewing()); CHECK (std::abs (p.previewFrom * p.getRender()->plan.grid.beats() - 12) < 1e-6);
+    play (p, 1024, 512); shot (*ed, out.getChildFile ("ui_intro.png")); p.setPreview (false); play (p, 4096, 512);
+    // Pressing it again puts everything back
+    button ("START OF SHUFFLE")->onClick(); pump (300); CHECK (p.getRender()->params == plain->params && p.getRender()->plan.outLength == plain->plan.outLength);
+    // Way two: drag the marker from the start
+    ed->mouseWheelMove (ev (400, 400, false), [] { MouseWheelDetails w {}; w.deltaY = 9; return w; }()); pump (60);
+    ed->mouseDown (ev (15, 15, false)); ed->mouseDrag (ev (200, 15, true)); shot (*ed, out.getChildFile ("ui_dragging.png")); ed->mouseDrag (ev (kickX - 2, 15, true)); ed->mouseUp (ev (kickX - 2, 15, true)); pump (400); placed();
+    p.setPreview (false); play (p, 4096, 512);
+
+    auto r = p.getRender(); const double beats = r->plan.grid.beats();
+    p.params.getParameter ("sync")->setValueNotifyingHost (1);
+    auto kicksOnBeat = [&] (const AudioBuffer<float>& x, double rate, double bpm, int from, int count) {
+        double worstMs = 0;
+        for (int k = 0; k < count; ++k)
+        {
+            const double want = (from + k) * 60 / bpm * rate; const int s = (int) want - (int) (0.05 * rate); float m = 0; int at = s;
+            for (int i = s; i < s + (int) (0.1 * rate) && i < x.getNumSamples(); ++i) m = jmax (m, std::abs (x.getSample (0, i)));
+            CHECK (m > 0.4f); while (at < x.getNumSamples() - 1 && std::abs (x.getSample (0, at)) < 0.6f * m) ++at;
+            worstMs = jmax (worstMs, std::abs (at - want) / rate * 1000);
+        }
+        return worstMs; };
+    for (double bpm : { 100.0, 120.0, 140.0 })
+    {
+        h.bpm = bpm; h.ppq = 0; h.playing = true; pump (30);
+        auto x = play (p, (int) (host * 40 * 60 / bpm) / 512 * 512, 512, {}, &h); // 40 beats, crossing from intro to shuffle at beat 12
+        const double w1 = kicksOnBeat (x, host, bpm, 12, 26), hz = pitchOf (x, (int) (host * 6 * 60 / bpm), 48000, host, 440);
+        const auto e = p.getExport(); const auto wav = out.getChildFile ("intro " + e.fileName() + ".wav"); CHECK (e.write (wav));
+        AudioFormatManager fm; fm.registerBasicFormats(); std::unique_ptr<AudioFormatReader> rd (fm.createReaderFor (wav)); AudioBuffer<float> y (2, (int) rd->lengthInSamples); rd->read (&y, 0, y.getNumSamples(), 0, true, true);
+        const double w2 = kicksOnBeat (y, sr, bpm, 12, 32);
+        std::printf ("  at %.0f BPM: worst kick %.1f ms off Live's beat, saved file %.1f ms, intro note %.1f Hz\n", bpm, w1, w2, hz);
+        CHECK (w1 < 7); CHECK (w2 < 7); CHECK (std::abs (hz - 440) < 0.6); CHECK (std::abs (y.getNumSamples() / sr - beats * 60 / bpm) < 0.001);
+        h.playing = false; play (p, 4096, 512);
+    }
+    // At its own speed nothing is stretched: the intro then the shuffle, sample for sample
+    p.params.getParameter ("sync")->setValueNotifyingHost (0); p.setRateAndBufferSizeDetails (sr, 512); p.prepareToPlay (sr, 512);
+    MidiBuffer on; on.addEvent (MidiMessage::noteOn (1, 60, 1.0f), 0); const int n = (int) r->plan.outLength / 512 * 512;
+    CHECK (worst (play (p, n, 512, on), r->result->audio, 0, n) < 1e-5f);
+    MidiBuffer off; off.addEvent (MidiMessage::noteOff (1, 60), 0); play (p, 4096, 512, off);
+    // Looping 8 bars across the join must stay the right length
+    p.previewFrom = 4 / beats; p.setPreview (true); pump (20);
+    const double lap = r->plan.outAt (36) - r->plan.outAt (4);
+    for (int at = 0; at < (int) (2.5 * lap); at += 512) { play (p, 512, 512); const double q = std::fmod (at + 512.0, lap); double d = std::abs (r->plan.outAt (p.playhead * beats) - r->plan.outAt (4) - q); d = jmin (d, std::abs (d - lap)); if (d > 1.5) { CHECK (d <= 1.5); std::printf ("  lap %.2f: %.1f out\n", at / lap, d); break; } }
+    p.setPreview (false); play (p, 4096, 512);
+    // DETECT listens from the marker on, and leaves it alone
+    p.redetect(); pump (1500); CHECK (p.hasShuffleStart()); CHECK (std::abs (p.getRender()->params.startSec - intro) < 0.003); CHECK (std::abs (p.getRender()->sourceBpm() - 120) < 0.05);
+    // It is saved in the set, and a new file clears it
+    MemoryBlock st; p.getStateInformation (st); ShuffleProcessor q; q.setStateInformation (st.getData(), (int) st.getSize()); CHECK (waitFor (q, "loose intro 120bpm")); CHECK (q.getRender()->params == p.getRender()->params);
+    p.loadFile (out.getChildFile ("kicks 120bpm.wav")); CHECK (waitFor (p, "kicks 120bpm")); CHECK (! p.hasShuffleStart());
+}
+
 int main (int argc, char** argv)
 {
     ScopedJuceInitialiser_GUI init;
     const File out (String::fromUTF8 (argv[argc - 1]));
-    if (argc == 2) tempoTests (out);
+    if (argc == 2) { tempoTests (out); introTests (out); }
     for (int a = 1; a < argc - 1; ++a)
     {
         const File f (String::fromUTF8 (argv[a]));
+        if (! f.existsAsFile()) { std::printf ("FAIL: no such file: %s\n", f.getFullPathName().toRawUTF8()); return 1; }
         exportTest (f, out);
+        { ShuffleProcessor q; q.loadFile (f); waitFor (q, f.getFileNameWithoutExtension()); if (auto x = q.getRender(); x && ! x->params.loop) viewTests (f, out); }
         ShuffleProcessor p; Head h; p.setPlayHead (&h);
         std::unique_ptr<ShuffleEditor> ed (static_cast<ShuffleEditor*> (p.createEditor()));
         if (a == 1) shot (*ed, out.getChildFile ("empty.png"));
@@ -196,11 +340,10 @@ int main (int argc, char** argv)
         std::printf ("  transport worst sample error %.6f\n", best); CHECK (best < 0.002f);
         h.playing = false; p.params.getParameter ("sync")->setValueNotifyingHost (0); play (p, 4096, 512);
 
-        // Preview is 8 bars and stops itself; changing the pattern mid-play must not blow up
-        p.setPreview (true); int blocks = 0;
-        while (blocks < 100000) { play (p, 512, 512); ++blocks; if (! p.isPreviewing()) break; if (blocks == 50) { p.params.getParameter ("cut4")->setValueNotifyingHost (1); pump (300); p.params.getParameter ("cut4")->setValueNotifyingHost (0); pump (300); } }
-        const double secs = blocks * 512 / r->sampleRate, want = 32 * 60 / r->outputBpm();
-        CHECK (std::abs (secs - want) < 1.0);
+        // The preview loops; changing the pattern mid-play must not blow up
+        p.setPreview (true);
+        for (int blocks = 0; blocks < 3000; ++blocks) { const float m = play (p, 512, 512).getMagnitude (0, 512); if (! (m < 4)) { CHECK (m < 4); break; } if (blocks == 50) { p.params.getParameter ("cut4")->setValueNotifyingHost (1); pump (300); p.params.getParameter ("cut4")->setValueNotifyingHost (0); pump (300); } }
+        CHECK (p.isPreviewing()); p.setPreview (false); play (p, 2048, 512); CHECK (play (p, 2048, 512).getMagnitude (0, 2048) == 0);
 
         // Slice dial: finer slices, same length and tempo
         for (int c : { 0, 2, 3 }) { p.params.getParameter ("slice")->setValueNotifyingHost ((float) c / 3); pump (300); auto x = p.getRender();

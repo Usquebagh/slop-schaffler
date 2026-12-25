@@ -127,6 +127,24 @@ int main()
         o = run (p, s, sr, plan);
         CHECK (o[(size_t) (0.5 * step)] == 1 && o[(size_t) (47.5 * step)] == 0);
     }
+    { // an uncut intro of any length: untouched, then the shuffle starts on a bar line and never drifts
+        const double step = 15 / 127.3 * sr;
+        for (double intro : { 0.4, 7.0, 16.0, 45.7 })
+            for (int per : { 16, 32 }) for (double sh : { 0.0, 0.03, -0.03 })
+            {
+                const auto lead = (int64_t) std::llround (intro * step);
+                std::vector<float> s ((size_t) (lead + std::llround (step * 640)));
+                for (size_t i = 0; i < s.size(); ++i) s[i] = (float) i + 1;
+                auto p = cutEvery ({ 3, 7, 11, 15 }); p.bpm = 127.3; p.slicesPerBar = per; p.startSec = lead / sr; p.keepIntro = true; p.cutShiftSec = sh;
+                auto o = run (p, s, sr, plan); const auto at = (int64_t) std::llround (plan.grid.introLength());
+                if (intro < 0.5) { CHECK (plan.grid.introSteps == (lead > plan.grid.step / 2 ? per : 0)); if (plan.grid.introSteps == 0) continue; }
+                CHECK (plan.grid.introSteps % per == 0 && plan.grid.introSteps * (16.0 / per) >= intro - 0.05 && plan.grid.introSteps * (16.0 / per) < intro + 16.1);
+                CHECK (std::abs (plan.outputBpm (sr) - 127.3 * 4 / 3) < 0.001);
+                for (int64_t i = 0; i < at - 2 - (sh < 0 ? 1500 : 0); i += 97) { const auto from = i - (at - lead); CHECK (std::abs (o[(size_t) i] - (from >= 0 ? (float) from + 1 : 0)) <= 1.01f); }
+                for (int bar = 0; bar < 39; ++bar) { const double out = plan.outAt (plan.grid.introBeats() + bar * 4), src = lead + bar * 16 * step; if (sh == 0) CHECK (std::abs (o[(size_t) std::llround (out)] - src) < 4); CHECK (std::abs (plan.beatAt (out) - plan.grid.introBeats() - bar * 4) < 1e-6); }
+            }
+        std::vector<float> s ((size_t) (step * 64)); Params all; all.cut.fill (true); all.keepIntro = true; all.startSec = step * 16 / sr; all.bpm = 127.3; run (all, s, sr, plan); CHECK (plan.outLength == 0);
+    }
     CHECK (labelledBpm ("Song 126bpm") == 126); CHECK (labelledBpm ("x_127.5 BPM") == 127.5); CHECK (labelledBpm ("Beat 710") == 0);
     std::printf (fails ? "%d FAILED\n" : "engine: all passed\n", fails);
     return fails != 0;

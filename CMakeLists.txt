@@ -1,11 +1,14 @@
 cmake_minimum_required(VERSION 3.22)
 set(CMAKE_OSX_DEPLOYMENT_TARGET 12.0 CACHE STRING "")
-project(ShuffleCutter VERSION 1.0.0 LANGUAGES C CXX OBJC OBJCXX)
+set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "") # Apple silicon and Intel
+project(ShuffleCutter VERSION 1.2.0 LANGUAGES C CXX OBJC OBJCXX)
 set(CMAKE_CXX_STANDARD 20)
 add_subdirectory(JUCE EXCLUDE_FROM_ALL)
 
+# Earlier names: "Shuffle Cutter", "Schaffel Slicer". The codes and bundle id must stay as they are:
+# Live finds the plugin in saved sets by them.
 juce_add_plugin(ShuffleCutter
-    COMPANY_NAME "Shuffle Cutter"
+    COMPANY_NAME "Lektroboy"
     BUNDLE_ID com.shufflecutter.plugin
     PLUGIN_MANUFACTURER_CODE Shuf
     PLUGIN_CODE Shc1
@@ -14,7 +17,7 @@ juce_add_plugin(ShuffleCutter
     NEEDS_MIDI_INPUT TRUE
     VST3_CATEGORIES Instrument Sampler
     COPY_PLUGIN_AFTER_BUILD FALSE
-    PRODUCT_NAME "Shuffle Cutter")
+    PRODUCT_NAME "Slop Schaffler")
 
 target_sources(ShuffleCutter PRIVATE Source/Processor.cpp Source/Editor.cpp)
 target_include_directories(ShuffleCutter SYSTEM PUBLIC ThirdParty/signalsmith-stretch ThirdParty/linear/include)

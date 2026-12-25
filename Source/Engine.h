@@ -19,6 +19,7 @@ struct Params
     int bars = 4;
     double bpm = 120.0;
     double startSec = 0.0;      // where beat 1 sits in the file (may be negative)
+    bool keepIntro = false;     // track: play everything before beat 1 uncut, then start the shuffle
     double endNudgeSec = 0.0;   // moves the end marker; the grid stays evenly spaced up to it
     int slicesPerBar = 16;      // 8, 16, 32 or 64
     std::array<bool, patternLength> cut {};
@@ -33,6 +34,9 @@ struct Grid
 {
     double start = 0, step = 1; // in source samples
     int steps = 0, perBar = 16;
+    int introSteps = 0;         // whole bars before the shuffle starts, never cut
+    double introBeats() const { return introSteps * 4.0 / perBar; }
+    double introLength() const { return introSteps * step; }
     double beats() const { return steps * 4.0 / perBar; }
     double bpm (double sr) const { return 240.0 * sr / (step * perBar); }
     double length() const { return step * steps; }
@@ -51,9 +55,19 @@ struct Plan
     int64_t outLength = 0;
 
     // The number of beats never changes, only their length, so the tempo rises.
-    double outputBpm (double sampleRate) const
+    double outputBpm (double sampleRate) const { return outLength > 0 ? 60.0 * sampleRate / samplesPerBeat() : 0.0; }
+    double samplesPerBeat() const { return ((double) outLength - grid.introLength()) / (grid.beats() - grid.introBeats()); }
+
+    // An uncut intro has longer beats than the shuffle after it, so beats and samples are matched in two parts
+    double outAt (double beat) const
     {
-        return outLength > 0 ? grid.beats() * 60.0 * sampleRate / (double) outLength : 0.0;
+        const double i = grid.introBeats();
+        return beat < i ? beat * grid.introLength() / i : grid.introLength() + (beat - i) * samplesPerBeat();
+    }
+    double beatAt (double out) const
+    {
+        const double i = grid.introLength();
+        return out < i ? out / i * grid.introBeats() : grid.introBeats() + (out - i) / samplesPerBeat();
     }
 };
 
@@ -77,6 +91,13 @@ inline Grid makeGrid (const Params& p, int64_t fileLen, double sr)
     g.steps = raw < 1.0 ? 0 : (int) std::max (1.0, std::ceil ((raw - 0.5) / unit)) * unit;
     g.steps = std::max (0, g.steps);
     g.step = g.steps > 0 ? std::max (nominal * 0.5, nominal + p.endNudgeSec * sr / g.steps) : nominal;
+    if (p.keepIntro && g.steps > 0 && g.start > 0.5 * g.step)
+    {
+        // Whole bars again, with silence in front, so the shuffle starts on a bar line
+        g.introSteps = (int) std::ceil ((g.start / g.step - 0.01) / unit) * unit;
+        g.start -= g.introLength();
+        g.steps += g.introSteps;
+    }
     return g;
 }
 
@@ -88,19 +109,19 @@ inline Plan makePlan (const Params& p, int64_t fileLen, double sr)
     if (g.steps == 0)
         return plan;
 
-    const double total = g.length();
+    const double total = g.length(), first = g.introLength(), body = total - first;
     const double size = std::clamp (p.cutSize, 0.0, 1.0) * g.step;
     const double shift = std::clamp (p.cutShiftSec * sr, -g.step, g.step);
 
     // Each cut ends exactly where the next 16th begins, so that hit keeps its attack.
     std::vector<std::pair<double, double>> cuts;
     if (size > 0.5)
-        for (int i = 0; i < g.steps; ++i)
-            if (p.cut[(size_t) (i % patternLength)])
+        for (int i = g.introSteps; i < g.steps; ++i)
+            if (p.cut[(size_t) ((i - g.introSteps) % patternLength)])
             {
                 const double b = (i + 1) * g.step + shift, a = b - size;
-                if (a < 0)          { cuts.push_back ({ a + total, total }); if (b > 0) cuts.push_back ({ 0, b }); }
-                else if (b > total) { if (a < total) cuts.push_back ({ a, total }); cuts.push_back ({ std::max (0.0, a - total), b - total }); }
+                if (a < first)      { cuts.push_back ({ a + body, std::min (total, b + body) }); if (b > first) cuts.push_back ({ first, b }); }
+                else if (b > total) { if (a < total) cuts.push_back ({ a, total }); cuts.push_back ({ std::max (first, a - body), b - body }); }
                 else                cuts.push_back ({ a, b });
             }
     std::sort (cuts.begin(), cuts.end());
@@ -122,6 +143,7 @@ inline Plan makePlan (const Params& p, int64_t fileLen, double sr)
     }
     keep (pos, total);
     plan.outLength = (int64_t) std::llround (out);
+    if ((double) plan.outLength - first < 2) { plan.outLength = 0; plan.segments.clear(); } // everything was cut
     return plan;
 }
 
