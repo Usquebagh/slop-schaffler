@@ -2,6 +2,7 @@
 #include "../Source/Editor.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <cstdio>
+#include <thread>
 using namespace juce;
 static int fails = 0;
 #define CHECK(x) do { if (!(x)) { ++fails; std::printf ("FAIL line %d: %s\n", __LINE__, #x); } } while (0)
@@ -158,6 +159,47 @@ static void exportTest (const File& song, const File& out)
     set ("sync", 0); CHECK (std::abs (p.getExport().bpm - r->outputBpm()) < 1e-6);
 }
 
+// REVERB on a real song, and saving it as an MP3
+static void reverbTest (const File& song, const File& out)
+{
+    AudioFormatManager fm; fm.registerBasicFormats();
+    ShuffleProcessor p; Head h; p.setPlayHead (&h); p.loadFile (song); CHECK (waitFor (p, song.getFileNameWithoutExtension()));
+    auto set = [&] (const char* id, float v) { auto* q = p.params.getParameter (id); q->setValueNotifyingHost (q->convertTo0to1 (v)); };
+    const auto dry = p.getRender(); const double sr = dry->sampleRate; CHECK (dry->params.reverb == 0); // off until asked for
+    MemoryBlock before; p.getStateInformation (before);
+    const auto t0 = Time::getMillisecondCounterHiRes(); set ("verb", 35); while (p.getRender() == dry) pump (2);
+    const auto wet = p.getRender(); const double took = Time::getMillisecondCounterHiRes() - t0;
+    CHECK (wet->plan.outLength == dry->plan.outLength);
+    const auto &d = dry->result->audio, &w = wet->result->audio; double dd = 0, xx = 0;
+    for (int i = 0; i < d.getNumSamples(); ++i) { const double x = w.getSample (0, i) - d.getSample (0, i); xx += x * x; dd += d.getSample (0, i) * d.getSample (0, i); }
+    std::printf ("  reverb 35%%: tail %.1f dB under the song, peak %.2f -> %.2f, redrawn in %.0f ms\n", 10 * std::log10 (xx / dd), d.getMagnitude (0, d.getNumSamples()), w.getMagnitude (0, w.getNumSamples()), took);
+    CHECK (xx > 0); CHECK (xx < 0.05 * dd); CHECK (took < 2500);
+    MemoryBlock st; p.getStateInformation (st); ShuffleProcessor q; q.setStateInformation (st.getData(), (int) st.getSize()); CHECK (waitFor (q, dry->name)); CHECK (q.getRender()->params == wet->params);
+    // A set saved before the dial existed opens without reverb
+    auto old = ValueTree::readFromData (before.getData(), before.getSize()); int removed = 0;
+    std::function<void (ValueTree)> strip = [&] (ValueTree t) { for (int i = t.getNumChildren(); --i >= 0;) { if (t.getChild (i)["id"].toString() == "verb") { t.removeChild (i, nullptr); ++removed; } else strip (t.getChild (i)); } };
+    strip (old); CHECK (removed == 1); { MemoryBlock m; { MemoryOutputStream o (m, false); old.writeToStream (o); }
+      q.setStateInformation (m.getData(), (int) m.getSize()); pump (300); CHECK (waitFor (q, dry->name)); CHECK (q.getRender()->params == dry->params); }
+    // Same sound in both formats, at the song's own tempo and at Live's
+    for (float sync : { 0.0f, 1.0f })
+    {
+        h.bpm = 136; h.playing = true; set ("sync", sync); play (p, 1024, 512, {}, &h); h.playing = false;
+        const auto e = p.getExport(); const auto wav = out.getChildFile (e.fileName() + " verb.wav"), mp3 = wav.withFileExtension ("mp3");
+        bool okW = false, okM = false; const auto t1 = Time::getMillisecondCounterHiRes(); double ms = 0;
+        { std::thread a ([&] { okW = e.write (wav); }), b ([&] { okM = e.write (mp3); ms = Time::getMillisecondCounterHiRes() - t1; }); a.join(); b.join(); } CHECK (okW); CHECK (okM);
+        std::unique_ptr<AudioFormatReader> rw (fm.createReaderFor (wav)), rm (fm.createReaderFor (mp3)); CHECK (rw != nullptr && rm != nullptr); if (! rw || ! rm) return;
+        const int n = jmin ((int) rw->lengthInSamples, (int) (sr * 20)); AudioBuffer<float> a (2, n), b (2, n + 4000); rw->read (&a, 0, n, 0, true, true); rm->read (&b, 0, n + 4000, 0, true, true);
+        double best = 0; int lag = 0;
+        for (int k = 0; k < 4000; ++k) { double ab = 0, bb = 1e-9, aa = 1e-9; for (int i = n / 2; i < n / 2 + 20000 && i < n; ++i) { const double u = a.getSample (0, i), v = b.getSample (0, i + k); ab += u * v; aa += u * u; bb += v * v; } if (const double c = ab / std::sqrt (aa * bb); c > best) { best = c; lag = k; } }
+        std::printf ("  MP3 of \"%s\": %.1f MB (WAV %.1f), %.1f s to save, %.2f%% the same, starts %d samples in, %.3f s vs %.3f s\n", e.fileName().toRawUTF8(), mp3.getSize() / 1e6, wav.getSize() / 1e6, ms / 1000, best * 100, lag, rm->lengthInSamples / rm->sampleRate, rw->lengthInSamples / sr);
+        CHECK (best > 0.995); CHECK (rm->sampleRate == sr); CHECK (mp3.getSize() < wav.getSize() / 3);
+    }
+    // Whatever name is typed, the file is what its name says
+    auto name = [&] (const char* typed, const char* ending) { return ShuffleProcessor::Export::named (out.getChildFile (typed), ending).getFileName(); };
+    CHECK (name ("lme.mp3.wav", ".wav") == "lme.mp3"); CHECK (name ("lme", ".wav") == "lme.wav"); CHECK (name ("lme.wav", ".wav") == "lme.wav"); CHECK (name ("a 150.67bpm", ".mp3") == "a 150.67bpm.mp3");
+    CHECK (name ("lme.wav.mp3", ".mp3") == "lme.wav"); CHECK (name ("x.MP3", ".mp3") == "x.mp3"); CHECK (name (".mp3", ".mp3") == ".mp3.mp3");
+}
+
 // Mouse on the real window: what is clicked or scrolled to must be what plays
 static void viewTests (const File& song, const File& out)
 {
@@ -309,7 +351,7 @@ int main (int argc, char** argv)
     {
         const File f (String::fromUTF8 (argv[a]));
         if (! f.existsAsFile()) { std::printf ("FAIL: no such file: %s\n", f.getFullPathName().toRawUTF8()); return 1; }
-        exportTest (f, out);
+        exportTest (f, out); reverbTest (f, out);
         { ShuffleProcessor q; q.loadFile (f); waitFor (q, f.getFileNameWithoutExtension()); if (auto x = q.getRender(); x && ! x->params.loop) viewTests (f, out); }
         ShuffleProcessor p; Head h; p.setPlayHead (&h);
         std::unique_ptr<ShuffleEditor> ed (static_cast<ShuffleEditor*> (p.createEditor()));

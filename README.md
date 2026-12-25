@@ -25,10 +25,11 @@ Every kick survives and the off-beat now falls two thirds of the way through the
 - **Whole songs or loops.** It works out the tempo, the first beat, and whether the file is a loop or a full track. Type the BPM if it guesses wrong.
 - **Project tempo or sample tempo.** Follow Live's tempo and play button with the pitch locked, or play at the song's own new speed.
 - **Clean to messy.** CUT SIZE sets how much of each slice goes, from straight, through loose swing, to a full triplet shuffle. OFFSET slides the grid against the audio.
+- **Blend the joins.** REVERB lets the sound just before each cut ring on over the join, with a short room that is mostly gone in a fifth of a second. At 0% it adds nothing.
 - **Any pattern.** Sixteen step keys choose which slices are cut, with presets. Slices can be 8ths, 16ths, 32nds or 64ths, for slow beats or fast jungle.
 - **Start of shuffle.** For songs with a loose intro, mark the first real beat. The intro plays uncut and the shuffle starts there, on a bar line.
 - **Loop and explore.** Click the waveform to loop 8 or 16 bars from there. Scroll, zoom, and compare with the original.
-- **Get it out.** Drag the result straight into Live, or save a WAV at the tempo you're hearing.
+- **Get it out.** Drag the result straight into Live, or save a WAV or a 320 kbps MP3 at the tempo you're hearing.
 
 Here the shuffle starts at the red marker, and the intro before it is left uncut:
 
@@ -51,8 +52,9 @@ To remove it, double-click **Uninstall Slop Schaffler.command**. It moves the pl
 1. Drop a song on the window and check the BPM.
 2. Click the waveform to loop from that bar.
 3. Turn **CUT SIZE**, then **OFFSET**. These two decide how clean or messy it sounds.
-4. Choose **PROJECT TEMPO** to follow Live, or **SAMPLE TEMPO** for the song's own speed.
-5. Drag the result into Live. Turn Warp off on the clip and set its Start to 0, as the file is already exactly in time.
+4. Add a little **REVERB** if the joins sound too abrupt. Try 20 to 40%.
+5. Choose **PROJECT TEMPO** to follow Live, or **SAMPLE TEMPO** for the song's own speed.
+6. Drag the result into Live. Turn Warp off on the clip and set its Start to 0, as the file is already exactly in time.
 
 | CUT SIZE (3rd of 4, at 1/16) | Off-beat lands at | Feel |
 |---|---|---|
@@ -94,3 +96,4 @@ The plugin is written to `build/ShuffleCutter_artefacts/Release/VST3`. The proje
 
 - [JUCE](https://juce.com), used under its own [licence terms](https://github.com/juce-framework/JUCE/blob/master/LICENSE.md)
 - [Signalsmith Stretch](https://github.com/Signalsmith-Audio/signalsmith-stretch) and [Signalsmith Linear](https://github.com/Signalsmith-Audio/linear), MIT licence, included in `ThirdParty`
+- [LAME](https://lame.sourceforge.io) 4.1, the MP3 encoder, under the LGPL. The encoder's source is unchanged and included in `ThirdParty/lame`, with our own `config.h`

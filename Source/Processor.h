@@ -81,7 +81,9 @@ public:
         bool project = false; // follow bpm, rather than the audio's own speed
         float gain = 1;
         juce::String fileName() const;
-        bool write (const juce::File&) const;
+        bool write (const juce::File&) const; // WAV, or MP3 if the name ends in .mp3
+        // The name to save as. An ending the user typed wins over the button's: "x.mp3.wav" means x.mp3
+        static juce::File named (const juce::File& chosen, const juce::String& ending);
         bool operator== (const Export& o) const { return render == o.render && project == o.project && std::abs (bpm - o.bpm) < 1e-6 && juce::approximatelyEqual (gain, o.gain); }
     };
     using Stretcher = signalsmith::stretch::SignalsmithStretch<float>;

@@ -99,6 +99,7 @@ ShuffleEditor::ShuffleEditor (ShuffleProcessor& p) : AudioProcessorEditor (p), p
         { "slice", "SLICE", "Length of each slice. The 16 squares are 16 slices of this size", "" },
         { "end", "END", "Moves the end point and evenly stretches the grid to meet it", " ms" },
         { "fade", "CROSSFADE", "Blends each join to remove clicks", " ms" },
+        { "verb", "REVERB", "Lets the sound before each cut ring on over the join, to blend it. Try 20 to 40%", " %" },
         { "gain", "VOLUME", "Output volume", " dB" } };
     for (size_t i = 0; i < dials.size(); ++i)
     {
@@ -142,16 +143,8 @@ ShuffleEditor::ShuffleEditor (ShuffleProcessor& p) : AudioProcessorEditor (p), p
         refresh(); });
     add (preview, "Loops from the orange marker until you stop it. Scroll to move it, or click a waveform to play from there", [this] { following = true; proc.setPreview (! proc.isPreviewing()); });
     add (original, "Hear the uncut audio at the same place", [this] { proc.playOriginal = ! proc.playOriginal; });
-    add (save, "Save what you hear as a WAV, at the tempo chosen above", [this] {
-        const auto what = proc.getExport(); // as it is now, whatever changes while the window is open
-        if (what.render == nullptr || saving != nullptr) return;
-        static File folder = File::getSpecialLocation (File::userDesktopDirectory);
-        chooser = std::make_unique<FileChooser> ("Save the result as", folder.getChildFile (what.fileName() + ".wav"), "*.wav");
-        chooser->launchAsync (FileBrowserComponent::saveMode | FileBrowserComponent::canSelectFiles | FileBrowserComponent::warnAboutOverwriting, [this, what] (const FileChooser& c) {
-            if (c.getResult() == File()) return;
-            const auto file = c.getResult().hasFileExtension ("wav") ? c.getResult() : c.getResult().getSiblingFile (c.getResult().getFileName() + ".wav");
-            folder = file.getParentDirectory();
-            saving = proc.startExport (what, file); refresh(); }); });
+    add (saveWav, "Save what you hear as a full quality WAV, at the tempo chosen above", [this] { saveAs (".wav"); });
+    add (saveMp3, "Save what you hear as a 320 kbps MP3, at the tempo chosen above", [this] { saveAs (".mp3"); });
     add (sampleTempo, "Plays at its own speed. Trigger it with MIDI notes (C3 is normal pitch) or the PLAY button", [this] { setProjectTempo (false); });
     add (projectTempo, "Time-stretched to Live's tempo with the pitch locked. Starts with Live's play button, or with MIDI notes if the track has them", [this] { setProjectTempo (true); });
     using BA = AudioProcessorValueTreeState::ButtonAttachment;
@@ -222,6 +215,20 @@ bool ShuffleEditor::overStartMarker (Point<int> p) const
     const int x = wave1.getX() + roundToInt ((introSteps() - viewStart) / viewLen * wave1.getWidth());
     return (wave1.contains (p) && Rectangle<int> (x, wave1.getY() + 20, 112, 18).contains (p)) // its label
         || ((wave1.contains (p) || wave2.contains (p)) && std::abs (p.x - x) <= 4);
+}
+
+void ShuffleEditor::saveAs (const String& ending)
+{
+    const auto what = proc.getExport(); // as it is now, whatever changes while the window is open
+    if (what.render == nullptr || saving != nullptr) return;
+    static File folder = File::getSpecialLocation (File::userDesktopDirectory);
+    chooser = std::make_unique<FileChooser> ("Save the result as", folder.getChildFile (what.fileName() + ending), "*" + ending);
+    chooser->launchAsync (FileBrowserComponent::saveMode | FileBrowserComponent::canSelectFiles | FileBrowserComponent::warnAboutOverwriting, [this, what, ending] (const FileChooser& c) {
+        if (c.getResult() == File()) return;
+        auto file = ShuffleProcessor::Export::named (c.getResult(), ending);
+        if (file != c.getResult()) file = file.getNonexistentSibling(); // the user was only asked about replacing the name they chose
+        folder = file.getParentDirectory();
+        saving = proc.startExport (what, file); refresh(); });
 }
 
 void ShuffleEditor::setView (double s, double l)
@@ -323,9 +330,10 @@ void ShuffleEditor::refresh()
     const double playing = isProjectTempo() ? proc.projectBpm.load() : 0; // 0: its own tempo
     if (std::abs (playing - shownBpm) > 0.004) { shownBpm = playing; repaint(); }
     projectTempo.setToggleState (isProjectTempo(), dontSendNotification); sampleTempo.setToggleState (! isProjectTempo(), dontSendNotification);
-    save.setButtonText (saving != nullptr ? "SAVING..." : "SAVE WAV");
+    const bool mp3 = saving != nullptr && saving->file.hasFileExtension ("mp3");
+    saveWav.setButtonText (saving != nullptr && ! mp3 ? "SAVING..." : "SAVE WAV"); saveMp3.setButtonText (mp3 ? "SAVING..." : "SAVE MP3");
     original.setToggleState (proc.playOriginal, dontSendNotification);
-    for (auto* b : { &half, &twice, &detect, &loopMode, &trackMode, &earlier, &later, &preview, &original, &save, &zoomIn, &zoomOut }) b->setEnabled (have);
+    for (auto* b : { &half, &twice, &detect, &loopMode, &trackMode, &earlier, &later, &preview, &original, &saveWav, &saveMp3, &zoomIn, &zoomOut }) b->setEnabled (have);
     const double lens[] { 64, 32, 8, 4, 1 }; // beats
     for (int i = 0; i < 5; ++i) zooms[i].setToggleState (approximatelyEqual (wantedBeats, lens[i]), dontSendNotification);
 }
@@ -359,8 +367,9 @@ void ShuffleEditor::resized()
     auto row = [&right] (Component& a, Component& b) { auto q = right.removeFromTop (28); a.setBounds (q.removeFromLeft (148)); b.setBounds (q.removeFromRight (148)); right.removeFromTop (4); };
     row (preview, original); row (sampleTempo, projectTempo);
     auto last = right.removeFromTop (34);
-    save.setBounds (last.removeFromRight (90)); last.removeFromRight (4); dragTile = last;
-    for (auto& d : dials) { auto c = r.removeFromLeft (92); d.l.setBounds (c.removeFromTop (16)); d.s.setBounds (c.removeFromTop (84)); }
+    for (auto* b : { &saveMp3, &saveWav }) { b->setBounds (last.removeFromRight (72)); last.removeFromRight (4); }
+    dragTile = last;
+    for (auto& d : dials) { auto c = r.removeFromLeft (81); d.l.setBounds (c.removeFromTop (16)); d.s.setBounds (c.removeFromTop (84)); }
 }
 
 void ShuffleEditor::drawWave (Graphics& g, Rectangle<int> b, bool result)
@@ -473,7 +482,7 @@ void ShuffleEditor::paint (Graphics& g)
     }
     const bool can = render != nullptr && render->plan.outLength > 0;
     g.setColour (can ? ink : edge); g.fillRect (dragTile); g.setColour (can ? key : bg);
-    g.setFont (font (13, true)); g.drawText (dragging != nullptr && dragging->state == ShuffleProcessor::ExportJob::working ? "PREPARING..." : "DRAG RESULT TO LIVE", dragTile, Justification::centred);
+    g.setFont (font (13, true)); g.drawText (dragging != nullptr && dragging->state == ShuffleProcessor::ExportJob::working ? "PREPARING..." : "DRAG TO LIVE", dragTile, Justification::centred);
     if (dropping) { g.setColour (keep); g.drawRect (getLocalBounds(), 4); }
 }
 

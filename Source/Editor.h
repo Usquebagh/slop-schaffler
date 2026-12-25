@@ -62,10 +62,11 @@ private:
     bool dropping = false, dragOutStarted = false, scrubbing = false, following = true;
     juce::Rectangle<int> wave1, wave2, overview, dragTile, stepRow;
 
-    std::array<Dial, 7> dials;
+    std::array<Dial, 8> dials;
     juce::Label bpmBox, barsBox;
     juce::TextButton load { "LOAD" }, half { "/2" }, twice { "x2" }, detect { "DETECT" }, loopMode { "LOOP" }, trackMode { "TRACK" };
-    juce::TextButton earlier { "<" }, later { ">" }, preview { "PLAY 8 BARS" }, original { "HEAR ORIGINAL" }, shuffleStart { "START OF SHUFFLE" }, sampleTempo { "SAMPLE TEMPO" }, projectTempo { "PROJECT TEMPO" }, save { "SAVE WAV" };
+    juce::TextButton earlier { "<" }, later { ">" }, preview { "PLAY 8 BARS" }, original { "HEAR ORIGINAL" }, shuffleStart { "START OF SHUFFLE" }, sampleTempo { "SAMPLE TEMPO" }, projectTempo { "PROJECT TEMPO" }, saveWav { "SAVE WAV" }, saveMp3 { "SAVE MP3" };
+    void saveAs (const juce::String& ending);
     juce::TextButton zoomOut { "-" }, zoomIn { "+" };
     juce::TextButton zooms[5] { juce::TextButton { "16 BARS" }, juce::TextButton { "8 BARS" }, juce::TextButton { "2 BARS" }, juce::TextButton { "1 BAR" }, juce::TextButton { "1 BEAT" } };
     juce::TextButton presets[5] { juce::TextButton { "2ND OF 4" }, juce::TextButton { "3RD OF 4" }, juce::TextButton { "4TH OF 4" }, juce::TextButton { "EVERY 3RD" }, juce::TextButton { "NONE" } };

@@ -145,6 +145,36 @@ int main()
             }
         std::vector<float> s ((size_t) (step * 64)); Params all; all.cut.fill (true); all.keepIntro = true; all.startSec = step * 16 / sr; all.bpm = 127.3; run (all, s, sr, plan); CHECK (plan.outLength == 0);
     }
+    { // reverb: only the moment before each cut rings on. Nothing else, and never the removed audio
+        const double step = 15 / 120.0 * sr; const auto at = [&] (double s16) { return (size_t) std::llround (s16 * step); };
+        auto wet = [&] (Params p, const std::vector<float>& s, double amount, int channel = 0) { plan = makePlan (p, (int64_t) s.size(), sr); std::vector<float> o ((size_t) plan.outLength); p.reverb = amount; addReverb (plan, p, sr, s.data(), (int64_t) s.size(), channel, o.data()); return o; };
+        auto power = [&] (const std::vector<float>& v, double fromSec, double toSec) { double e = 0; const auto a = (size_t) (fromSec * sr), b = std::min (v.size(), (size_t) (toSec * sr)); for (size_t i = a; i < b; ++i) e += v[i] * v[i]; return e / (double) (b - a); };
+        auto noise = [seed = 1u] () mutable { seed = seed * 1664525u + 1013904223u; return (float) ((double) seed / 4294967296.0 - 0.5); };
+        auto p = cutEvery ({ 3 }); p.bpm = 120;
+        std::vector<float> s (at (64)); for (size_t i = at (0); i < at (2); ++i) s[i] = noise(); // sound, then a cut, then silence
+        const double join = 2 * step / sr;
+        auto w = wet (p, s, 1);
+        CHECK (wet (p, s, 0) == std::vector<float> (w.size()));                            // 0% adds nothing at all
+        CHECK (power (w, 0, join - 0.091) == 0);                                           // nothing until the cut comes
+        CHECK (power (w, join, join + 0.04) > 1e-4);                                       // it carries on past the join
+        CHECK (power (w, join + 0.2, join + 0.25) < 0.05 * power (w, join, join + 0.04));  // but not for long
+        CHECK (power (w, join + 0.6, join + 1.2) < 1e-4 * power (w, join, join + 0.04));
+        auto half = wet (p, s, 0.5); CHECK (std::abs (power (half, 0, 2) / power (w, 0, 2) - 0.25) < 1e-4);
+        CHECK (wet (p, s, 1, 1) != w);                                                     // the two sides differ
+        std::vector<float> gone (at (64)); for (size_t i = at (2) + 1; i < at (3); ++i) gone[i] = noise(); // sound only where it is cut
+        CHECK (power (wet (p, gone, 1), 0, 4) == 0);
+        auto none = p; none.cut.fill (false); CHECK (power (wet (none, s, 1), 0, 4) == 0);  // no cuts, no reverb
+        // A loop's last tail runs into its first bar, just as if it had already gone round
+        auto q = cutEvery ({ 3, 7, 11, 15 }); q.loop = true; q.bars = 1; std::vector<float> one (at (16)); for (auto& x : one) x = noise();
+        std::vector<float> four; for (int i = 0; i < 4; ++i) four.insert (four.end(), one.begin(), one.end());
+        const auto a = wet (q, one, 1); q.bars = 4; const auto b = wet (q, four, 1); float diff = 0;
+        for (size_t i = 0; i < a.size(); ++i) diff = std::max (diff, std::abs (a[i] - b[a.size() + i])); std::printf ("reverb loop seam difference %.5f\n", diff); CHECK (diff < 0.002f);
+        CHECK (std::abs (a.front() - a.back()) < 0.2f);
+        // An uncut intro stays as it was
+        auto t = cutEvery ({ 3, 7, 11, 15 }); t.keepIntro = true; t.startSec = 40 * step / sr; std::vector<float> song (at (200)); for (auto& x : song) x = noise();
+        const auto c = wet (t, song, 1); CHECK (power (c, 0, plan.grid.introLength() / sr) == 0); CHECK (power (c, plan.grid.introLength() / sr, 8) > 1e-4);
+        for (double rate : { 8000.0, 48000.0, 192000.0 }) { Room room (rate, 0); float m = 0; for (int i = 0; i < (int) rate * 3; ++i) { m = room.next (i < 2000 ? noise() : 0); CHECK (std::abs (m) < 8); if (! (std::abs (m) < 8)) break; } CHECK (std::abs (m) < 1e-5f); }
+    }
     CHECK (labelledBpm ("Song 126bpm") == 126); CHECK (labelledBpm ("x_127.5 BPM") == 127.5); CHECK (labelledBpm ("Beat 710") == 0);
     std::printf (fails ? "%d FAILED\n" : "engine: all passed\n", fails);
     return fails != 0;

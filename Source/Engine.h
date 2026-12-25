@@ -12,6 +12,7 @@ namespace engine
 {
 constexpr int patternLength = 16; // the pattern is always 16 slices, whatever a slice is worth
 constexpr double halfPi = 1.57079632679489661923;
+constexpr double reverbLevel = 0.7; // at 100%
 
 struct Params
 {
@@ -26,6 +27,7 @@ struct Params
     double cutShiftSec = 0.0;   // slides every cut earlier or later
     double cutSize = 1.0;       // fraction of a slice to remove
     double crossfadeSec = 0.004;
+    double reverb = 0.0;        // 0..1: how much of the sound before each cut rings on over the join
 
     bool operator== (const Params&) const = default;
 };
@@ -189,6 +191,97 @@ inline void render (const Plan& plan, const Params& p, double sr, const float* s
             o = (float) (o * std::cos (t) + read (from - j) * std::sin (t));
         }
     }
+}
+
+// A small, short room for blending joins: eight delay lines feeding each other, losing treble as they fade
+class Room
+{
+public:
+    Room (double sr, int channel)
+    {
+        // The two sides differ slightly, which gives the tail some width
+        const double wide = channel == 0 ? 1.0 : 1.063;
+        const double lineMs[] { 11.3, 14.9, 18.7, 22.1, 26.3, 29.9, 34.1, 37.7 }, passMs[] { 2.3, 5.1, 7.9 };
+        for (size_t i = 0; i < 8; ++i)
+        {
+            lines[i].buf.assign ((size_t) std::max (1.0, lineMs[i] * wide * 0.001 * sr), 0.0f);
+            lines[i].gain = (float) std::pow (10.0, -3.0 * (double) lines[i].buf.size() / (sr * decaySec));
+        }
+        for (size_t i = 0; i < 3; ++i) passes[i].buf.assign ((size_t) std::max (1.0, passMs[i] * wide * 0.001 * sr), 0.0f);
+        lowCut = coeff (180, sr); highCut = coeff (6000, sr);
+    }
+    float next (float x)
+    {
+        for (auto& l : low) { l += lowCut * (x - l); x -= l; } // no bass, so kicks stay tight
+        for (auto& p : passes)
+        {
+            float& d = p.buf[p.at]; const float y = d - 0.6f * x;
+            d = x + 0.6f * y; x = y;
+            if (++p.at == p.buf.size()) p.at = 0;
+        }
+        float v[8], out = 0;
+        for (size_t i = 0; i < 8; ++i)
+        {
+            auto& l = lines[i];
+            l.damp += highCut * (l.buf[l.at] - l.damp);
+            v[i] = l.damp * l.gain; out += (i & 1) ? -v[i] : v[i];
+        }
+        for (size_t h = 1; h < 8; h *= 2)
+            for (size_t i = 0; i < 8; i += 2 * h)
+                for (size_t j = i; j < i + h; ++j) { const float a = v[j], b = v[j + h]; v[j] = a + b; v[j + h] = a - b; }
+        for (size_t i = 0; i < 8; ++i)
+        {
+            auto& l = lines[i];
+            l.buf[l.at] = x + 0.35355339f * v[i];
+            if (++l.at == l.buf.size()) l.at = 0;
+        }
+        return out;
+    }
+    static constexpr double decaySec = 0.45;
+
+private:
+    static float coeff (double hz, double sr) { return (float) (1.0 - std::exp (-4.0 * halfPi * hz / sr)); }
+    struct Line { std::vector<float> buf; size_t at = 0; float gain = 0, damp = 0; };
+    std::array<Line, 8> lines;
+    std::array<Line, 3> passes;
+    std::array<float, 2> low {};
+    float lowCut = 0, highCut = 0;
+};
+
+// Lets the last moment before each cut ring on over what follows. Only that moment feeds the
+// room, never the removed audio, whose own drum hit would come back. It is added on top, so the
+// audio itself, its timing and its length don't change.
+inline void addReverb (const Plan& plan, const Params& p, double sr, const float* src, int64_t srcLen, int channel, float* out)
+{
+    const auto total = plan.outLength;
+    if (p.reverb <= 0 || total < 2) return;
+    std::vector<float> send ((size_t) total);
+    const int64_t base = std::llround (plan.grid.start);
+    const size_t n = plan.segments.size();
+    bool any = false;
+    for (size_t k = p.loop ? 0 : 1; k < n; ++k) // a song has no join from its end to its start
+    {
+        const auto& next = plan.segments[k];
+        const auto& prev = plan.segments[(k + n - 1) % n];
+        if (next.srcStart - prev.srcEnd + (k == 0 ? plan.grid.length() : 0.0) < 1.0) continue;
+        const auto len = std::min ((int64_t) (0.09 * sr), prev.outLen);
+        const int64_t from = base + std::llround (prev.srcEnd), joint = k == 0 ? total : next.outStart;
+        for (int64_t j = 1; j <= len; ++j)
+        {
+            int64_t i = from - j;
+            if (p.loop && srcLen > 0) i = ((i % srcLen) + srcLen) % srcLen;
+            if (i < 0 || i >= srcLen) continue;
+            const double swell = std::cos (halfPi * (double) j / (double) len); // loudest at the cut
+            send[(size_t) (joint - j)] = src[i] * (float) (swell * swell * std::min (1.0, (double) j / (0.003 * sr)));
+        }
+        any = true;
+    }
+    if (! any) return;
+    Room room (sr, channel);
+    if (p.loop) // start with the tail that is already ringing from the last time round
+        for (int64_t i = -(int64_t) (2 * Room::decaySec * sr); i < 0; ++i) room.next (send[(size_t) (((i % total) + total) % total)]);
+    const auto level = (float) (std::min (1.0, p.reverb) * reverbLevel);
+    for (int64_t i = 0; i < total; ++i) out[i] += level * room.next (send[(size_t) i]);
 }
 
 // A tempo written in the file name, such as "Song 126bpm" (0 if there is none)

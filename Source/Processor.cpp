@@ -1,5 +1,6 @@
 #include "Processor.h"
 #include "Editor.h"
+#include "lame.h"
 using namespace juce;
 
 namespace
@@ -23,6 +24,7 @@ AudioProcessorValueTreeState::ParameterLayout layout()
     dial ("shift", "Cut Position", -60, 60, 0.1f, 0, "ms");
     dial ("size", "Cut Size", 0, 100, 0.1f, 100, "%");
     dial ("fade", "Crossfade", 0, 30, 0.1f, 4, "ms");
+    dial ("verb", "Reverb", 0, 100, 0.1f, 0, "%");
     dial ("gain", "Volume", -36, 12, 0.1f, 0, "dB");
     sw ("sync", "Project Tempo", false); // off: the sample's own tempo
     for (int i = 0; i < engine::patternLength; ++i)
@@ -98,7 +100,7 @@ engine::Params ShuffleProcessor::readParams() const
     p.bpm = v ("bpm"); p.slicesPerBar = 8 << roundToInt (v ("slice"));
     p.keepIntro = keepIntro && ! p.loop;
     p.startSec = anchor + v ("start") * 0.001; p.endNudgeSec = v ("end") * 0.001;
-    p.cutShiftSec = v ("shift") * 0.001; p.cutSize = v ("size") * 0.01; p.crossfadeSec = v ("fade") * 0.001;
+    p.cutShiftSec = v ("shift") * 0.001; p.cutSize = v ("size") * 0.01; p.crossfadeSec = v ("fade") * 0.001; p.reverb = v ("verb") * 0.01;
     for (int i = 0; i < engine::patternLength; ++i) p.cut[(size_t) i] = params.getRawParameterValue (cutId (i))->load() > 0.5f;
     return p;
 }
@@ -200,8 +202,12 @@ void ShuffleProcessor::doRender (const engine::Params& p)
     r->plan = engine::makePlan (p, in.getNumSamples(), sourceRate);
     r->result = new Clip();
     r->result->audio.setSize (in.getNumChannels(), (int) r->plan.outLength);
+    const ScopedNoDenormals quick;
     for (int c = 0; c < in.getNumChannels(); ++c)
+    {
         engine::render (r->plan, p, sourceRate, in.getReadPointer (c), in.getNumSamples(), r->result->audio.getWritePointer (c));
+        engine::addReverb (r->plan, p, sourceRate, in.getReadPointer (c), in.getNumSamples(), c, r->result->audio.getWritePointer (c));
+    }
     r->result->buildPeaks();
     lastRendered = p; haveRendered = true;
     keepAlive.add (r.get());
@@ -338,6 +344,53 @@ String ShuffleProcessor::Export::fileName() const
     return File::createLegalFileName (render->name + " shuffle " + b + "bpm");
 }
 
+File ShuffleProcessor::Export::named (const File& chosen, const String& ending)
+{
+    auto name = chosen.getFileName(), use = ending;
+    for (bool again = true; again;)
+    {
+        again = false;
+        for (auto* e : { ".wav", ".mp3" })
+            if (name.length() > 4 && name.endsWithIgnoreCase (e)) { use = e; name = name.dropLastCharacters (4); again = true; }
+    }
+    return chosen.getSiblingFile (name + use);
+}
+
+namespace
+{
+// LAME at 320 kbps, the best MP3 allows
+struct Mp3Writer
+{
+    Mp3Writer (OutputStream& o, double sr, int channels) : stream (o), start (o.getPosition()), lame (lame_init())
+    {
+        if (lame == nullptr) return;
+        lame_set_errorf (lame, nullptr); lame_set_msgf (lame, nullptr); lame_set_debugf (lame, nullptr);
+        lame_set_in_samplerate (lame, roundToInt (sr));
+        if (sr > 48000) lame_set_out_samplerate (lame, 48000);
+        lame_set_num_channels (lame, channels); lame_set_mode (lame, channels == 1 ? MONO : JOINT_STEREO);
+        lame_set_brate (lame, 320); lame_set_quality (lame, 2);
+        ok = lame_init_params (lame) >= 0;
+    }
+    ~Mp3Writer() { if (lame != nullptr) lame_close (lame); }
+    bool write (const AudioBuffer<float>& a, int n)
+    {
+        data.resize ((size_t) (n * 5 / 4 + 7200));
+        return ok && put (lame_encode_buffer_ieee_float (lame, a.getReadPointer (0), a.getReadPointer (a.getNumChannels() - 1), n, data.data(), (int) data.size()));
+    }
+    bool finish()
+    {
+        data.resize (7200);
+        if (! ok || ! put (lame_encode_flush (lame, data.data(), (int) data.size()))) return false;
+        // The first frame says exactly how long the audio is, so players can skip MP3's padding
+        const auto size = lame_get_lametag_frame (lame, data.data(), data.size());
+        const auto end = stream.getPosition();
+        return size == 0 || (size <= data.size() && stream.setPosition (start) && stream.write (data.data(), size) && stream.setPosition (end));
+    }
+    bool put (int n) { return n >= 0 && stream.write (data.data(), (size_t) n); }
+    OutputStream& stream; const int64 start; lame_global_flags* lame; std::vector<unsigned char> data; bool ok = false;
+};
+}
+
 bool ShuffleProcessor::Export::write (const File& file) const
 {
     if (render == nullptr || render->plan.outLength < 2 || bpm <= 0) return false;
@@ -355,8 +408,10 @@ bool ShuffleProcessor::Export::write (const File& file) const
     {
         std::unique_ptr<OutputStream> stream = temp.getFile().createOutputStream();
         if (stream == nullptr) return false;
-        auto writer = WavAudioFormat().createWriterFor (stream, AudioFormatWriterOptions().withSampleRate (sr).withNumChannels (channels).withBitsPerSample (24));
-        if (writer == nullptr) return false;
+        std::unique_ptr<Mp3Writer> mp3;
+        std::unique_ptr<AudioFormatWriter> writer;
+        if (file.hasFileExtension ("mp3")) mp3 = std::make_unique<Mp3Writer> (*stream, sr, channels);
+        else if (writer = WavAudioFormat().createWriterFor (stream, AudioFormatWriterOptions().withSampleRate (sr).withNumChannels (channels).withBitsPerSample (24)); writer == nullptr) return false;
 
         constexpr int size = 4096;
         AudioBuffer<float> out (channels, size);
@@ -400,8 +455,9 @@ bool ShuffleProcessor::Export::write (const File& file) const
             }
             else for (int c = 0; c < channels; ++c) out.copyFrom (c, 0, in, c, done, n);
             out.applyGain (0, n, gain);
-            if (! writer->writeFromAudioSampleBuffer (out, 0, n)) return false;
+            if (! (mp3 != nullptr ? mp3->write (out, n) : writer->writeFromAudioSampleBuffer (out, 0, n))) return false;
         }
+        if (mp3 != nullptr && ! mp3->finish()) return false;
     }
     return temp.overwriteTargetFileWithTemporary();
 }

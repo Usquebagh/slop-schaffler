@@ -23,7 +23,8 @@ QUICK START
    or drag the red SHUFFLE STARTS marker to it.
    The intro then plays uncut and the shuffle starts there. Zoom in to be exact. Press the button again to go back to the start.
    If the tempo looks wrong, press DETECT afterwards: it listens only from that point on.
-6. SAVE WAV, or drag the result into Live. In Live, turn Warp off on the clip and set Start to 0.
+6. For a smoother blend, turn up REVERB: the sound before each cut rings on over the join. Try 20 to 40%.
+7. SAVE WAV, SAVE MP3 (320 kbps), or drag the result into Live. Use the WAV or the drag for making music. In Live, turn Warp off on the clip and set Start to 0.
 
 
 UNINSTALL
