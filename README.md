@@ -39,7 +39,7 @@ Here the shuffle starts at the red marker, and the intro before it is left uncut
 
 You need macOS 12 or later, on Apple silicon or Intel, and a host that loads VST3 instruments. There is no Windows version.
 
-1. Download the zip from [Releases](../../releases/latest) and unzip it.
+1. **[Download Slop Schaffler 1.3.0](https://github.com/Usquebagh/slop-schaffler/raw/main/download/Slop-Schaffler-1.3.0.zip)** (zip, 10 MB) and unzip it.
 2. Double-click **Install Slop Schaffler.command**. It doesn't need a password.
 3. Restart Live, search the browser for "Slop" and drag it onto a MIDI track.
 
@@ -90,6 +90,7 @@ The plugin is written to `build/ShuffleCutter_artefacts/Release/VST3`. The proje
 | `Source/Editor.*` | The window |
 | `Tests/` | Tests for the engine and the whole plugin |
 | `check.sh` | Builds, tests, and installs only if everything passes. Needs [pluginval](https://github.com/Tracktion/pluginval) |
+| `download/` | The ready-made zip |
 | `package.sh` | Makes the zip, with the installer and uninstaller |
 
 ## Credits
