@@ -57,7 +57,20 @@ public:
     Render::Ptr getRender() const { const juce::SpinLock::ScopedLockType l (renderLock); return latest; }
     juce::String getStatus() const { const juce::ScopedLock l (stateLock); return status; }
     bool isBusy() const { return busy; }
-    juce::File writeResult (const juce::File& folder) const; // returns the new file, or {} on failure
+    // Everything needed to write exactly what is being heard: tempo, pitch and volume
+    struct Export
+    {
+        Render::Ptr render;
+        double bpm = 0;
+        float gain = 1;
+        juce::String fileName() const;
+        bool write (const juce::File&) const;
+        bool operator== (const Export& o) const { return render == o.render && std::abs (bpm - o.bpm) < 1e-6 && juce::approximatelyEqual (gain, o.gain); }
+    };
+    using Stretcher = signalsmith::stretch::SignalsmithStretch<float>;
+    struct ExportJob { Export what; juce::File file; enum State { working, done, failed }; std::atomic<int> state { working }; };
+    Export getExport() const;
+    std::shared_ptr<ExportJob> startExport (const Export&, const juce::File&); // runs in the background
     void userSetBpm (double);
     void userSetBars (int);
     void userSetLoopMode (bool);
@@ -136,8 +149,8 @@ private:
     std::atomic<double> previewStart { 0 };
     juce::SmoothedValue<float> gainSmooth;
     std::vector<float> sinc;
+    juce::ThreadPool exporter { 1 };
 
-    using Stretcher = signalsmith::stretch::SignalsmithStretch<float>;
     static constexpr double maxStretch = 8;
     static constexpr int chunk = 256;
     std::array<Stretcher, 4> stretchers;

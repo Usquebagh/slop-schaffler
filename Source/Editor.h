@@ -45,6 +45,8 @@ private:
     Render::Ptr render;
     juce::String status;
     double shownBpm = 0, viewStart = 0, viewLen = 128, head = -1, wantedBeats = 32, dragView = 0;
+    std::shared_ptr<ShuffleProcessor::ExportJob> saving, dragging;
+    int dragState = -1;
     bool dropping = false, dragOutStarted = false, scrubbing = false;
     juce::Rectangle<int> wave1, wave2, overview, dragTile, stepRow;
 

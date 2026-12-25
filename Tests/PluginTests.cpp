@@ -112,6 +112,52 @@ static void tempoTests (const File& out)
     std::printf ("  cpu while stretching: %.2f%%\n", (Time::getMillisecondCounterHiRes() - t0) / 100);
 }
 
+// The saved file must be what was heard: the dial settings from a real session, at project tempo
+static void exportTest (const File& song, const File& out)
+{
+    ShuffleProcessor p; Head h; p.setPlayHead (&h); AudioFormatManager fm; fm.registerBasicFormats();
+    auto set = [&] (const char* id, float v) { auto* q = p.params.getParameter (id); q->setValueNotifyingHost (q->convertTo0to1 (v)); };
+    p.loadFile (song); CHECK (waitFor (p, song.getFileNameWithoutExtension()));
+    set ("start", 36.7f); set ("end", -69.9f); set ("shift", 31.8f); set ("size", 70.4f); set ("gain", -3); set ("sync", 1); pump (400);
+    auto r = p.getRender(); const double sr = r->sampleRate;
+    p.setRateAndBufferSizeDetails (sr, 512); p.prepareToPlay (sr, 512);
+    h.bpm = 136; h.ppq = 0; h.playing = true;
+    auto heard = play (p, 512 * 2500, 512, {}, &h);
+    const auto t0 = Time::getMillisecondCounterHiRes();
+    auto job = p.startExport (p.getExport(), out.getChildFile (p.getExport().fileName() + ".wav"));
+    while (job->state == ShuffleProcessor::ExportJob::working) pump (10);
+    CHECK (job->state == ShuffleProcessor::ExportJob::done);
+    std::unique_ptr<AudioFormatReader> rd (fm.createReaderFor (job->file)); CHECK (rd != nullptr); if (! rd) return;
+    const double want = r->plan.grid.beats() * 60 / 136;
+    std::printf ("  own tempo %.2f, saved as \"%s\" in %.1fs, %.3f s long (136 BPM means %.3f)\n", r->outputBpm(), job->file.getFileName().toRawUTF8(), (Time::getMillisecondCounterHiRes() - t0) / 1000, rd->lengthInSamples / sr, want);
+    CHECK (std::abs (rd->lengthInSamples / sr - want) < 0.001); CHECK (job->file.getFileName().contains ("136bpm"));
+    AudioBuffer<float> saved (2, (int) rd->lengthInSamples); rd->read (&saved, 0, saved.getNumSamples(), 0, true, true);
+    double ab = 0, aa = 0, bb = 0; const int n = jmin (heard.getNumSamples(), saved.getNumSamples());
+    for (int i = 0; i < n; ++i) { const double a = heard.getSample (0, i), b = saved.getSample (0, i); ab += a * b; aa += a * a; bb += b * b; }
+    // The stretcher's wave phases depend on block size, so compare what the ear does: loudness
+    // over time in lows and highs, and its timing, in every 2 second stretch
+    double worstMatch = 1, worstLag = 0; const int hop = (int) (sr / 1000); // 1 ms
+    for (int band = 0; band < 2; ++band)
+    {
+        auto env = [&] (const AudioBuffer<float>& x) { std::vector<double> e; double lp = 0, sum = 0, sm = 0; const double k = 1 - std::exp (-6.2832 * 200 / sr);
+            for (int i = 0; i < n; ++i) { const double v = x.getSample (0, i); lp += k * (v - lp); const double q = band ? v - lp : lp; sum += q * q; if ((i + 1) % hop == 0) { sm += 0.15 * (std::sqrt (sum / hop) - sm); e.push_back (sm); sum = 0; } } return e; };
+        const auto a = env (heard), b = env (saved);
+        for (int s0 = 50; s0 + 2050 < (int) a.size(); s0 += 2000)
+        {
+            double top = -1; int lag = 0;
+            for (int d = -40; d <= 40; ++d) { double ma = 0, mb = 0; for (int i = 0; i < 2000; ++i) { ma += a[(size_t) (s0 + i)]; mb += b[(size_t) (s0 + i + d)]; } ma /= 2000; mb /= 2000; double xy = 0, xx = 1e-12, yy = 1e-12;
+                for (int i = 0; i < 2000; ++i) { const double u = a[(size_t) (s0 + i)] - ma, w = b[(size_t) (s0 + i + d)] - mb; xy += u * w; xx += u * u; yy += w * w; } if (const double c = xy / std::sqrt (xx * yy); c > top) { top = c; lag = d; } }
+            worstMatch = jmin (worstMatch, top); worstLag = jmax (worstLag, (double) std::abs (lag));
+        }
+    }
+    std::printf ("  saved vs heard over %.0f s: worst loudness match %.1f%%, worst timing gap %.0f ms, level %+.2f dB (raw waveform %.0f%%)\n", n / sr, 100 * worstMatch, worstLag, 10 * std::log10 (bb / aa), 100 * ab / std::sqrt (aa * bb));
+    CHECK (worstMatch > 0.95); CHECK (worstLag <= 2); CHECK (std::abs (10 * std::log10 (bb / aa)) < 0.3);
+    auto d = detect::analyse (saved.getReadPointer (0), saved.getNumSamples(), sr);
+    std::printf ("  tempo detected in the saved file: %.3f\n", d.bpm);
+    // Sample tempo still saves at its own speed
+    set ("sync", 0); CHECK (std::abs (p.getExport().bpm - r->outputBpm()) < 1e-6);
+}
+
 int main (int argc, char** argv)
 {
     ScopedJuceInitialiser_GUI init;
@@ -120,6 +166,7 @@ int main (int argc, char** argv)
     for (int a = 1; a < argc - 1; ++a)
     {
         const File f (String::fromUTF8 (argv[a]));
+        exportTest (f, out);
         ShuffleProcessor p; Head h; p.setPlayHead (&h);
         std::unique_ptr<ShuffleEditor> ed (static_cast<ShuffleEditor*> (p.createEditor()));
         if (a == 1) shot (*ed, out.getChildFile ("empty.png"));
@@ -170,7 +217,7 @@ int main (int argc, char** argv)
         std::printf ("  saved set size %.1f MB\n", st.getSize() / 1e6);
         p.params.getParameter ("fade")->setValueNotifyingHost (4.0f / 30); pump (200);
 
-        const auto w = p.writeResult (out); CHECK (w.existsAsFile()); std::printf ("  wrote %s\n", w.getFileName().toRawUTF8());
+        const auto ex = p.getExport(); const auto w = out.getChildFile (ex.fileName() + ".wav"); CHECK (ex.write (w)); CHECK (w.existsAsFile()); std::printf ("  wrote %s\n", w.getFileName().toRawUTF8());
         if (r->params.loop) { p.userSetBars (4); pump (300); CHECK (p.getRender()->plan.grid.steps == 64); std::printf ("  as 4 bars: %d slices\n", p.getRender()->plan.grid.steps); shot (*ed, out.getChildFile ("ui_4bars.png")); }
         else { p.userSetBpm (136); pump (400); CHECK (std::abs (p.getRender()->sourceBpm() - 136) < 1e-3); }
     }

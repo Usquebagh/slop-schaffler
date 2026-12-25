@@ -100,13 +100,16 @@ ShuffleEditor::ShuffleEditor (ShuffleProcessor& p) : AudioProcessorEditor (p), p
     add (later, "Move beat 1 one 16th later", [this] { shiftBeat (1); });
     add (preview, "Plays from the marker. Click either waveform to move it", [this] { proc.setPreview (! proc.isPreviewing()); });
     add (original, "Hear the uncut audio at the same place", [this] { proc.playOriginal = ! proc.playOriginal; });
-    add (save, "Save the result as a WAV", [this] {
-        chooser = std::make_unique<FileChooser> ("Save into which folder?", File::getSpecialLocation (File::userDesktopDirectory));
-        chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectDirectories, [this] (const FileChooser& c) {
+    add (save, "Save what you hear as a WAV, at the tempo chosen above", [this] {
+        const auto what = proc.getExport(); // as it is now, whatever changes while the window is open
+        if (what.render == nullptr || saving != nullptr) return;
+        static File folder = File::getSpecialLocation (File::userDesktopDirectory);
+        chooser = std::make_unique<FileChooser> ("Save the result as", folder.getChildFile (what.fileName() + ".wav"), "*.wav");
+        chooser->launchAsync (FileBrowserComponent::saveMode | FileBrowserComponent::canSelectFiles | FileBrowserComponent::warnAboutOverwriting, [this, what] (const FileChooser& c) {
             if (c.getResult() == File()) return;
-            auto f = proc.writeResult (c.getResult());
-            if (f == File()) AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Shuffle Cutter", "Couldn't save the file there.");
-            else f.revealToUser(); }); });
+            const auto file = c.getResult().hasFileExtension ("wav") ? c.getResult() : c.getResult().getSiblingFile (c.getResult().getFileName() + ".wav");
+            folder = file.getParentDirectory();
+            saving = proc.startExport (what, file); refresh(); }); });
     add (sampleTempo, "Plays at its own speed. Trigger it with MIDI notes (C3 is normal pitch) or PLAY 8 BARS", [this] { setProjectTempo (false); });
     add (projectTempo, "Time-stretched to Live's tempo with the pitch locked. Starts with Live's play button, or with MIDI notes if the track has them", [this] { setProjectTempo (true); });
     using BA = AudioProcessorValueTreeState::ButtonAttachment;
@@ -171,6 +174,13 @@ void ShuffleEditor::timerCallback()
             if (const double s = h * totalSteps(); s < viewStart || s > viewStart + viewLen) setView (std::floor (s / viewLen) * viewLen, viewLen);
         repaint (wave1.getUnion (overview));
     }
+    if (saving != nullptr && saving->state != ShuffleProcessor::ExportJob::working)
+    {
+        if (saving->state == ShuffleProcessor::ExportJob::done) saving->file.revealToUser();
+        else AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Shuffle Cutter", "Couldn't save " + saving->file.getFullPathName());
+        saving = nullptr;
+    }
+    if (const int now = dragging != nullptr ? dragging->state.load() : -1; now != dragState) { dragState = now; repaint (dragTile); }
     refresh();
 }
 
@@ -197,6 +207,7 @@ void ShuffleEditor::refresh()
     const double playing = isProjectTempo() ? proc.projectBpm.load() : 0; // 0: its own tempo
     if (std::abs (playing - shownBpm) > 0.004) { shownBpm = playing; repaint(); }
     projectTempo.setToggleState (isProjectTempo(), dontSendNotification); sampleTempo.setToggleState (! isProjectTempo(), dontSendNotification);
+    save.setButtonText (saving != nullptr ? "SAVING..." : "SAVE WAV");
     original.setToggleState (proc.playOriginal, dontSendNotification);
     for (auto* b : { &half, &twice, &detect, &loopMode, &trackMode, &earlier, &later, &preview, &original, &save }) b->setEnabled (have);
     const double lens[] { 32, 8, 4, 1 }; // beats
@@ -290,7 +301,8 @@ void ShuffleEditor::paint (Graphics& g)
     String info = render != nullptr ? render->name : String();
     if (render != nullptr && render->plan.outLength > 0)
         info << "   " << friendlyTempo (render->sourceBpm()) << " BPM"
-             << (std::abs (render->sourceBpm() - std::round (render->sourceBpm())) > 0.0015 ? " (measured " + tempoText (render->sourceBpm()) + ")" : String()) << " in, " << tempoText (std::round (render->outputBpm() * 100) / 100) << (shownBpm > 0 ? " BPM out, playing at " + friendlyTempo (shownBpm) + " (pitch locked)" : " BPM out");
+             << (std::abs (render->sourceBpm() - std::round (render->sourceBpm())) > 0.0015 ? " (exactly " + tempoText (render->sourceBpm()) + ")" : String()) << " in, "
+             << (shownBpm > 0 ? friendlyTempo (shownBpm) + " BPM out (project tempo, pitch locked)" : friendlyTempo (render->outputBpm()) + " BPM out");
     if (status.isNotEmpty()) info = render != nullptr && ! proc.isBusy() ? render->name + "   " + status : status;
     g.setColour (status.isNotEmpty() ? keep : dim);
     g.drawText (info, 180, 14, getWidth() - 290, 32, Justification::centredLeft);
@@ -322,7 +334,7 @@ void ShuffleEditor::paint (Graphics& g)
     }
     const bool can = render != nullptr && render->plan.outLength > 0;
     g.setColour (can ? keep : line); g.drawRect (dragTile, 2);
-    g.setFont (font (13, true)); g.drawText ("DRAG RESULT TO LIVE", dragTile, Justification::centred);
+    g.setFont (font (13, true)); g.drawText (dragging != nullptr && dragging->state == ShuffleProcessor::ExportJob::working ? "PREPARING..." : "DRAG RESULT TO LIVE", dragTile, Justification::centred);
     if (dropping) { g.setColour (keep); g.drawRect (getLocalBounds(), 4); }
 }
 
@@ -334,6 +346,19 @@ void ShuffleEditor::mouseDown (const MouseEvent& e)
     dragOutStarted = false; scrubbing = overview.contains (e.getPosition());
     dragView = viewStart;
     if (scrubbing) mouseDrag (e);
+    if (dragTile.contains (e.getPosition()))
+    {
+        // Make the file while the drag begins, unless this exact one was already made
+        const auto what = proc.getExport();
+        if (what.render == nullptr || what.render->plan.outLength < 2) return;
+        if (dragging != nullptr && dragging->what == what && dragging->state != ShuffleProcessor::ExportJob::failed
+            && (dragging->state == ShuffleProcessor::ExportJob::working || dragging->file.existsAsFile())) return;
+        // Live plays dragged files from where they are, so keep them somewhere permanent
+        const auto folder = File::getSpecialLocation (File::userMusicDirectory).getChildFile ("Shuffle Cutter");
+        folder.createDirectory();
+        dragging = proc.startExport (what, folder.getNonexistentChildFile (what.fileName(), ".wav", true));
+        repaint (dragTile);
+    }
 }
 
 void ShuffleEditor::mouseDrag (const MouseEvent& e)
@@ -343,10 +368,9 @@ void ShuffleEditor::mouseDrag (const MouseEvent& e)
     if (wave1.contains (down) || wave2.contains (down)) return setView (dragView - e.getDistanceFromDragStartX() * viewLen / wave1.getWidth(), viewLen);
     if (dragTile.contains (down) && ! dragOutStarted && e.getDistanceFromDragStart() > 4)
     {
+        if (dragging == nullptr || dragging->state != ShuffleProcessor::ExportJob::done) return; // still being made: keep holding
         dragOutStarted = true;
-        // Live references dragged files where they are, so keep them somewhere permanent
-        const auto f = proc.writeResult (File::getSpecialLocation (File::userMusicDirectory).getChildFile ("Shuffle Cutter"));
-        if (f != File()) DragAndDropContainer::performExternalDragDropOfFiles ({ f.getFullPathName() }, false, this);
+        DragAndDropContainer::performExternalDragDropOfFiles ({ dragging->file.getFullPathName() }, false, this);
     }
 }
 

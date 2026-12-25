@@ -265,18 +265,87 @@ void ShuffleProcessor::loadFile (const File& f)
     request = std::make_unique<Request> (Request { f, {}, f.getFileNameWithoutExtension(), true });
 }
 
-File ShuffleProcessor::writeResult (const File& folder) const
+ShuffleProcessor::Export ShuffleProcessor::getExport() const
 {
-    auto r = getRender();
-    if (r == nullptr || r->plan.outLength == 0 || ! folder.createDirectory()) return {};
-    const auto base = File::createLegalFileName (r->name + " shuffle " + String (r->outputBpm(), 2).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") + "bpm");
-    auto file = folder.getNonexistentChildFile (base, ".wav", false);
-    std::unique_ptr<OutputStream> out = file.createOutputStream();
-    if (out == nullptr) return {};
-    WavAudioFormat wav;
-    auto w = wav.createWriterFor (out, AudioFormatWriterOptions().withSampleRate (r->sampleRate).withNumChannels (r->result->audio.getNumChannels()).withBitsPerSample (24));
-    if (w == nullptr || ! w->writeFromAudioSampleBuffer (r->result->audio, 0, r->result->audio.getNumSamples())) return {};
-    return file;
+    Export e;
+    e.render = getRender();
+    if (e.render != nullptr)
+        e.bpm = params.getRawParameterValue ("sync")->load() > 0.5f ? projectBpm.load() : e.render->outputBpm();
+    e.gain = Decibels::decibelsToGain (params.getRawParameterValue ("gain")->load());
+    return e;
+}
+
+String ShuffleProcessor::Export::fileName() const
+{
+    auto b = String (bpm, 2);
+    if (b.containsChar ('.')) b = b.trimCharactersAtEnd ("0").trimCharactersAtEnd (".");
+    return File::createLegalFileName (render->name + " shuffle " + b + "bpm");
+}
+
+bool ShuffleProcessor::Export::write (const File& file) const
+{
+    if (render == nullptr || render->plan.outLength < 2 || bpm <= 0) return false;
+    const auto& in = render->result->audio;
+    const double sr = render->sampleRate;
+    const int channels = in.getNumChannels(), inLen = in.getNumSamples();
+    const double rate = bpm / render->outputBpm();              // input samples per output sample
+    const bool stretch = std::abs (rate - 1) > 5e-4;            // the same rule as playback
+    const int outLen = stretch ? roundToInt (inLen / rate) : inLen;
+
+    TemporaryFile temp (file); // a failed or cancelled save never leaves half a file behind
+    {
+        std::unique_ptr<OutputStream> stream = temp.getFile().createOutputStream();
+        if (stream == nullptr) return false;
+        auto writer = WavAudioFormat().createWriterFor (stream, AudioFormatWriterOptions().withSampleRate (sr).withNumChannels (channels).withBitsPerSample (24));
+        if (writer == nullptr) return false;
+
+        constexpr int size = 4096;
+        AudioBuffer<float> out (channels, size);
+        Stretcher s;
+        AudioBuffer<float> feed;
+        int64 fed = 0; int lead = 0;
+        auto fill = [&] (int count)
+        {
+            feed.setSize (channels, jmax (1, count), false, false, true);
+            for (int c = 0; c < channels; ++c)
+                for (int i = 0; i < count; ++i)
+                {
+                    int64 k = fed + i;
+                    // A loop runs into its own start, so it stays seamless. A song ends.
+                    if (render->params.loop) k %= inLen;
+                    feed.setSample (c, i, k < inLen ? in.getSample (c, (int) k) : 0.0f);
+                }
+            fed += count;
+        };
+        if (stretch)
+        {
+            s.configure (channels, roundToInt (sr * 0.08), roundToInt (sr * 0.02)); // as in playback
+            lead = s.outputSeekLength ((float) rate);
+            fill (lead);
+            s.outputSeek (feed.getArrayOfReadPointers(), lead);
+        }
+        for (int done = 0; done < outLen; done += size)
+        {
+            const int n = jmin (size, outLen - done);
+            if (stretch)
+            {
+                fill ((int) ((int64) std::llround ((done + n) * rate) + lead - fed));
+                s.process (feed.getArrayOfReadPointers(), feed.getNumSamples(), out.getArrayOfWritePointers(), n);
+            }
+            else for (int c = 0; c < channels; ++c) out.copyFrom (c, 0, in, c, done, n);
+            out.applyGain (0, n, gain);
+            if (! writer->writeFromAudioSampleBuffer (out, 0, n)) return false;
+        }
+    }
+    return temp.overwriteTargetFileWithTemporary();
+}
+
+std::shared_ptr<ShuffleProcessor::ExportJob> ShuffleProcessor::startExport (const Export& e, const File& file)
+{
+    auto job = std::make_shared<ExportJob>();
+    job->what = e; job->file = file;
+    exporter.addJob ([job] { job->state = job->what.write (job->file) ? ExportJob::done : ExportJob::failed; });
+    return job;
 }
 
 //==============================================================================
