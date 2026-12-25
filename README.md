@@ -6,7 +6,7 @@ Turns straight 4/4 songs into a shuffle. Drop in a whole track or a loop, and Sl
 
 It's a VST3 instrument for macOS, made for Ableton Live.
 
-![Slop Schaffler in Ableton Live, with a drum loop above and its shuffled result below](docs/slop-schaffler.png)
+![Slop Schaffler, with a drum loop above and its shuffled result below](docs/slop-schaffler.png)
 
 ## How it works
 
